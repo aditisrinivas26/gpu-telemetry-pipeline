@@ -186,6 +186,27 @@ func (s *MemoryStore) Put(ctx context.Context, e Entry) error {
 	return nil
 }
 
+// AllEntries returns every entry currently retained across every GPU -
+// i.e. exactly the state a fresh replay would need to reconstruct, with
+// no already-evicted or already-deduped-away history included. This is
+// not part of the Reader interface (it's not a query endpoint; it's the
+// snapshot primitive internal/store/wal.go's Compact uses), so it isn't
+// reachable from the public API. Order is GPU-by-GPU in `gpus`' natural
+// (unspecified) map order, each GPU's own entries in ascending
+// timestamp order (how they're already kept) - sufficient for a replay
+// to reconstruct identical state, since Put's dedup key never compares
+// across GPUs.
+func (s *MemoryStore) AllEntries() []Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]Entry, 0)
+	for _, rec := range s.gpus {
+		out = append(out, rec.entries...)
+	}
+	return out
+}
+
 // resolveLocked finds the GPU id refers to, by uuid first and gpu_id second.
 // Callers must hold at least s.mu's read lock.
 func (s *MemoryStore) resolveLocked(id string) (*gpuRecord, error) {

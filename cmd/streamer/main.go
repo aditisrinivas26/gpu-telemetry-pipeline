@@ -128,8 +128,20 @@ func main() {
 
 	rows := telemetry.Shard(result.Rows, *shardIndex, *shardCount)
 	if len(rows) == 0 {
-		log.Error("shard owns zero rows", "shard_index", *shardIndex, "shard_count", *shardCount)
-		os.Exit(1)
+		// Mirrors cmd/collector's "owns zero partitions; idling" exactly
+		// (not a crash): this is a perfectly reachable, non-malformed
+		// configuration - Shard hashes by Hostname, so --shard-count
+		// greater than the CSV's number of distinct hosts deterministically
+		// leaves some shards with nothing, same as AssignPartitions can
+		// for a collector. Exiting here (the original behavior) meant
+		// Kubernetes would restart this one shard's Deployment forever on
+		// an input that can never change outcome - a permanent crash-loop,
+		// not a transient error a retry could fix.
+		log.Info("owns zero rows; idling", "shard_index", *shardIndex, "shard_count", *shardCount, "total_rows", len(result.Rows))
+		health.SetReady(true)
+		<-ctx.Done()
+		log.Info("shutting down", "published", 0)
+		return
 	}
 	log.Info("streaming", "rows", len(rows), "total_rows", len(result.Rows), "shard_index", *shardIndex, "shard_count", *shardCount, "topic", *topic, "broker_addr", *brokerAddr, "interval", *interval)
 

@@ -169,8 +169,31 @@ retention/eviction behave identically whether an entry arrived live or
 via replay. `--wal-path` is empty by default (in-memory only, exactly
 the original behavior); the Helm chart turns it on by default via a
 mounted PVC (`api.persistence.enabled`, default `true`) - see
-"Known limitations" for what this does *not* solve (unbounded WAL
-growth over a very long run; no multi-replica write path).
+"Known limitations" for what this does *not* solve (no multi-replica
+write path).
+
+**Compaction, so the WAL doesn't just grow forever.** Without it, the
+file would accumulate one line per `Put` - including retried/duplicate
+writes `MemoryStore` dedupes in memory, and samples it's since evicted
+via `--max-samples-per-gpu` - indefinitely. `WAL.Compact(entries)`
+rewrites the file down to exactly what's currently retained
+(`MemoryStore.AllEntries()`), crash-safely: the new contents are written
+and `fsync`'d to a temp file first, and only then atomically
+`os.Rename`'d into place, so a crash at any point either leaves the
+original file exactly as it was (temp file abandoned, harmless) or the
+fully-compacted one (nothing in between is ever observable).
+`NewPersistentStore` calls this once automatically right after every
+replay - free, since replay already read the whole file into memory -
+bounding growth across restarts with no configuration; `--wal-compact-
+interval` (off by default; the Helm chart sets it to `1h`) additionally
+compacts on a running interval, for a process that doesn't restart often
+enough for that alone to be enough. `PersistentStore` serializes `Put`
+against `Compact` with its own lock (spanning both of `Put`'s two steps -
+the WAL append and the in-memory apply), closing the one race a naive
+implementation would have: a `Compact` running in the gap between those
+two steps could otherwise snapshot memory before an already-durably-
+appended write was applied to it, then discard the file that write was
+in - the one case this lock exists specifically to make impossible.
 
 ### API Gateway (`internal/apiserver`, `cmd/api`)
 
@@ -284,7 +307,35 @@ everywhere, not the same one twice.
   per-shard Deployments and every surviving shard keeps its same index)
   rather than a live rebalance - acceptable for the exercise's "up to 10,
   not dynamically fluctuating under load" framing, but not a drop-in
-  replacement for a real consumer-group protocol.
+  replacement for a real consumer-group protocol. The `[1, 10]` bound
+  itself is enforced in three places that all agree: `cmd/streamer`'s/
+  `cmd/collector`'s own `validateShardCount` (crashes a misconfigured
+  pod loudly, with a clear log line, if violated); the Helm chart
+  (`templates/_helpers.tpl`'s `gpu-telemetry.validate`, which `fail`s the
+  *render itself* - `helm lint`/`helm template`/`helm install` all catch
+  it before any pod is even created) for `streamer.replicaCount`,
+  `collector.replicaCount`, **and** `api.replicaCount` (which must be
+  exactly `1` - unlike the shard counts, nothing in `cmd/api` itself
+  enforces this, since there's no equivalent "shard index" concept
+  there to validate; the Helm-level check is the only guard, closing
+  what would otherwise be a silent-wrong-data footgun - see "Known
+  limitations"); and this README.
+- **Zero-owned-shard edge case, handled the same way on both tiers.**
+  `internal/mq.AssignPartitions` can return zero partitions for a given
+  collector shard (if `collector.replicaCount` exceeds the topic's
+  partition count); `internal/telemetry.Shard` - which hashes rows by
+  `Hostname`, not position - can likewise leave a streamer shard with
+  zero rows if `streamer.replicaCount` exceeds the CSV's number of
+  distinct hosts. Both are reachable, valid configurations, not bugs,
+  and both are now handled identically: log it plainly, report `/healthz`
+  ready (there's nothing wrong, just nothing to do), and idle until a
+  shutdown signal - not exit. The collector side was always built this
+  way; the streamer side originally exited with an error instead, which
+  on an input exercising this case would have crash-looped that shard's
+  Deployment forever (Kubernetes restarting a pod whose outcome a
+  retry can never change) - confirmed by deliberately constructing a
+  2-host CSV and running all 10 shard indices against it: 8 correctly
+  logged `"owns zero rows; idling"` and stayed up, rather than exiting.
 - **Performance.** The CSV is loaded into memory once per streamer
   (a few thousand rows - trivial), so steady-state streaming is just a
   timer tick plus a channel send/RPC call, not repeated disk I/O. The
@@ -335,15 +386,33 @@ everywhere, not the same one twice.
   `cmd/api` out would need a real shared backend (behind the same
   `store.Store` interface, which was kept behind an interface for exactly
   this reason) or a WAL-per-replica-plus-merge scheme, neither of which
-  this pass implements.
-- The WAL file only grows: it's one line per `Put` (including retried/
-  duplicate writes `MemoryStore` itself dedupes in memory), with no
-  compaction against what's actually still retained once
-  `--max-samples-per-gpu` evicts old entries from memory. Fine for this
-  exercise's data volumes and runtimes; a long-running production
-  deployment would want periodic compaction (rewrite the file from a
-  live snapshot) - not implemented, since it's meaningfully more work
-  than "survive an ordinary restart", which is what was asked for.
+  this pass implements. The Helm chart now `fail`s its own render if
+  `api.replicaCount` is ever set to anything but `1` (see "Trade-offs"
+  above), so this stays a documented design boundary rather than a value
+  someone could quietly set wrong and get silently inconsistent query
+  results from (no scheduling conflict to notice it by, unlike the PVC
+  case below, if `api.persistence.enabled` were also off).
+- ~~The WAL file only grows~~ - fixed: see "Compaction" above
+  (`WAL.Compact`, called automatically after every replay and optionally
+  on `--wal-compact-interval`).
+- The api pod's PVC is annotated `helm.sh/resource-policy: keep` (see
+  `deployments/helm/gpu-telemetry/templates/api-pvc.yaml`) so a `helm
+  uninstall`, or toggling `api.persistence.enabled` back to `false`,
+  doesn't delete it or the telemetry on it - but that also means it's
+  never cleaned up automatically either; deliberately discarding old
+  telemetry needs an explicit `kubectl delete pvc`.
+- If `api.persistence.enabled` (the chart's default) and the cluster has
+  no usable `StorageClass` (no default, and `api.persistence
+  .storageClassName` wasn't set to one that exists), nothing fails
+  loudly: `helm install`/`upgrade` only create objects, they don't wait
+  for them, so the PVC is created but stays `Pending` forever and the
+  api pod never schedules - `kubectl get pvc,pods` is how you'd notice
+  (also printed in `NOTES.txt` after every install/upgrade). Not
+  something the chart can safely detect and fail on at render time
+  (`helm template`/`helm lint` run with no cluster connection at all, so
+  there's no reliable "no default StorageClass" signal available then
+  that wouldn't also misfire during every offline render) - documented
+  instead.
 - The broker is a single point of failure/single replica by design (an
   at-least-once, in-memory queue needs one place that owns "what hasn't
   been acked yet"); partition assignment is static (set by replica count),
@@ -517,19 +586,19 @@ make openapi          # (re)generate api/swagger.json and api/swagger.yaml via s
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (133
+`make test` runs every package's unit tests with the race detector (138
 tests, zero race warnings as of this pass). Current per-package coverage:
 
 | Package | Coverage |
 |---|---|
-| `internal/store` | 93.3% |
 | `internal/healthz` | 94.7% |
 | `internal/telemetry` | 90.0% |
+| `internal/store` | 89.8% |
 | `internal/apiserver` | 86.9% |
 | `internal/mq` | 85.5% |
+| `cmd/api` | 50.9% |
 | `cmd/collector` | 31.7% |
-| `cmd/api` | 29.7% |
-| `cmd/streamer` | 19.1% |
+| `cmd/streamer` | 18.5% |
 | **total** | **72.5%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over

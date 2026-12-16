@@ -18,3 +18,22 @@ Then, in another terminal:
 To scale streamers/collectors (up to 10 each):
 
   helm upgrade {{ .Release.Name }} <chart> --reuse-values --set streamer.replicaCount=5 --set collector.replicaCount=5
+{{- if .Values.api.persistence.enabled }}
+
+The api gateway persists telemetry to a PersistentVolumeClaim
+({{ include "gpu-telemetry.fullname" . }}-api-data) so it survives a
+restart. This install only *creates* that PVC - it does not wait for it
+to actually bind. If your cluster has no default StorageClass (and
+api.persistence.storageClassName wasn't set to one that exists), the PVC
+will stay Pending forever and the api pod won't schedule. Check with:
+
+  kubectl get pvc,pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
+
+If that's what you see, either set api.persistence.storageClassName to a
+StorageClass your cluster actually has, or fall back to in-memory-only
+with: --set api.persistence.enabled=false
+
+This PVC is kept even if you later disable persistence or uninstall this
+release (see api-pvc.yaml) - delete it yourself with `kubectl delete pvc`
+if you want the old telemetry gone too.
+{{- end }}

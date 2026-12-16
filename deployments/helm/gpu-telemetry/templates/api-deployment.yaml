@@ -53,6 +53,9 @@ spec:
             - --max-samples-per-gpu={{ .Values.api.maxSamplesPerGPU }}
             {{- if .Values.api.persistence.enabled }}
             - --wal-path=/data/telemetry.wal
+            {{- if .Values.api.persistence.compactInterval }}
+            - --wal-compact-interval={{ .Values.api.persistence.compactInterval }}
+            {{- end }}
             {{- end }}
             {{- if .Values.api.auth.enabled }}
             - --api-key=$(API_KEY)

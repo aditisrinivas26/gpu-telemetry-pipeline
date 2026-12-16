@@ -21,16 +21,21 @@ import (
 // makes sure a restart can rebuild the same in-memory state rather than
 // starting from zero.
 //
-// Known limitation: the file only ever grows (one line per Put, including
-// retried/duplicate writes store.MemoryStore itself would dedupe). A
-// long-running deployment would eventually want periodic compaction
-// (rewrite the file from a live snapshot, dropping entries MemoryStore has
-// already evicted via --max-samples-per-gpu) - not implemented here, since
-// it's a meaningfully bigger piece of work than "survive an ordinary
-// restart", which is what was asked for.
+// Without Compact, the file would only ever grow: one line per Put,
+// including retried/duplicate writes MemoryStore itself dedupes in
+// memory, and samples MemoryStore has since evicted via
+// --max-samples-per-gpu. Compact rewrites the file down to exactly the
+// entries currently retained - see its doc comment for how that's done
+// without ever risking the data a crash mid-compaction could otherwise
+// lose. NewPersistentStore calls it once automatically after every
+// replay (free - replay already read the whole file), which bounds
+// growth across restarts with zero configuration; cmd/api's
+// --wal-compact-interval additionally calls it periodically, for
+// processes that run a long time between restarts.
 type WAL struct {
-	mu sync.Mutex
-	f  *os.File
+	mu   sync.Mutex
+	path string
+	f    *os.File
 }
 
 // OpenWAL opens (creating if necessary) the WAL file at path for
@@ -42,7 +47,7 @@ func OpenWAL(path string) (*WAL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open wal %s: %w", path, err)
 	}
-	return &WAL{f: f}, nil
+	return &WAL{path: path, f: f}, nil
 }
 
 // Append durably writes e to the WAL, returning only once it's fsync'd to
@@ -54,6 +59,10 @@ func OpenWAL(path string) (*WAL, error) {
 func (w *WAL) Append(e Entry) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.appendLocked(e)
+}
+
+func (w *WAL) appendLocked(e Entry) error {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("store: wal encode: %w", err)
@@ -63,6 +72,70 @@ func (w *WAL) Append(e Entry) error {
 		return fmt.Errorf("store: wal write: %w", err)
 	}
 	return w.f.Sync()
+}
+
+// Compact rewrites the WAL to contain exactly entries - normally the
+// result of MemoryStore.AllEntries(), i.e. precisely what's currently
+// retained - discarding the accumulated history of duplicate-retried and
+// already-evicted samples that otherwise makes the file only ever grow.
+// Entry order is preserved as given (AllEntries already returns each
+// GPU's own entries in ascending timestamp order, which is all replay
+// ordering ever needs: Put's dedup key never compares across GPUs).
+//
+// Crash-safe at every point: the new contents are written to a temporary
+// file and fully fsync'd *before* anything about the original path
+// changes, then os.Rename - a single, non-partial syscall on the same
+// filesystem - atomically swaps it into place. A crash before the rename
+// leaves the original WAL exactly as it was (the temp file is simply
+// abandoned, harmless, and overwritten by the next Compact attempt); a
+// crash after it leaves the fully-compacted file in place, which
+// ReplayWAL reads exactly like any other WAL, since that's all it is.
+// There is no state in between where the on-disk file is partially
+// written or ambiguous.
+func (w *WAL) Compact(entries []Entry) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	tmpPath := w.path + ".compact.tmp"
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("store: wal compact: open temp file: %w", err)
+	}
+	enc := json.NewEncoder(tmp)
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("store: wal compact: encode: %w", err)
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("store: wal compact: sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("store: wal compact: close temp file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, w.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("store: wal compact: rename into place: %w", err)
+	}
+
+	// The rename replaced w.path's directory entry; w.f, opened before
+	// this call, still refers to the file's *old* (now unlinked) inode
+	// and would keep appending to a file nothing can see anymore if kept
+	// around. Open a fresh handle onto the new inode for future Appends,
+	// then release the old one.
+	newF, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("store: wal compact: reopen after rename: %w", err)
+	}
+	old := w.f
+	w.f = newF
+	return old.Close()
 }
 
 // Close flushes and closes the underlying file.
@@ -118,16 +191,34 @@ func ReplayWAL(path string, dst Writer) (int, error) {
 // PersistentStore wraps a MemoryStore with a WAL so every write survives a
 // restart. Reads are served straight from the embedded MemoryStore,
 // unchanged - all of MemoryStore's query logic, dedup and retention
-// behavior apply identically; only Put (and Close) differ.
+// behavior apply identically; only Put, Compact and Close differ.
 type PersistentStore struct {
 	*MemoryStore
 	wal *WAL
+	// mu serializes Put against Compact at a level neither WAL's nor
+	// MemoryStore's own internal locks do on their own: Put is two
+	// separate critical sections back to back (WAL.Append, then
+	// MemoryStore.Put), and without a lock spanning both, a Compact
+	// running concurrently could snapshot MemoryStore's state in the gap
+	// between them - after an entry's durably on disk in the old WAL,
+	// but before it's applied to memory - and then discard that WAL
+	// entirely in favor of a snapshot that doesn't include it. Holding
+	// this for all of Put and all of Compact makes that gap impossible
+	// to observe from the outside: every Put either completes (both
+	// steps) entirely before a Compact's snapshot, or is blocked until
+	// that Compact finishes and lands in the freshly-compacted file
+	// exactly like any other Put would.
+	mu sync.Mutex
 }
 
 // NewPersistentStore replays path's existing WAL contents (if any) into a
-// fresh MemoryStore, then returns a Store that durably persists every
-// subsequent Put to the same file before applying it - so a process
-// restart picks up exactly where it left off. Also returns how many
+// fresh MemoryStore, compacts the file down to exactly that resulting
+// state (free - replay just read the whole thing into memory anyway; see
+// Compact's doc comment for why this is always safe to do), then returns
+// a Store that durably persists every subsequent Put to the same file
+// before applying it - so a process restart picks up exactly where it
+// left off, and the file's growth is bounded to "since the last restart"
+// rather than "since the beginning of time". Also returns how many
 // entries were replayed, for a useful startup log line.
 func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, error) {
 	ms := NewMemoryStore(opts...)
@@ -135,11 +226,24 @@ func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, err
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: replay %s: %w", path, err)
 	}
+	// Best-effort cleanup of a temp file a prior process could have left
+	// behind if it crashed between Compact writing+closing it and the
+	// rename that would have consumed it - never consulted by ReplayWAL,
+	// so it's harmless clutter either way, but there's no reason to leave
+	// it lying around once we know we're about to Compact again below.
+	_ = os.Remove(path + ".compact.tmp")
+
 	wal, err := OpenWAL(path)
 	if err != nil {
 		return nil, 0, err
 	}
-	return &PersistentStore{MemoryStore: ms, wal: wal}, n, nil
+	ps := &PersistentStore{MemoryStore: ms, wal: wal}
+	if n > 0 {
+		if err := ps.Compact(); err != nil {
+			return nil, 0, fmt.Errorf("store: compact %s after replay: %w", path, err)
+		}
+	}
+	return ps, n, nil
 }
 
 // Put durably appends e to the WAL before applying it to the in-memory
@@ -147,10 +251,24 @@ func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, err
 // only ever lose the *in-memory* update, which the next restart's replay
 // re-derives from the WAL anyway.
 func (s *PersistentStore) Put(ctx context.Context, e Entry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.wal.Append(e); err != nil {
 		return fmt.Errorf("store: wal append: %w", err)
 	}
 	return s.MemoryStore.Put(ctx, e)
+}
+
+// Compact rewrites the WAL down to exactly the entries currently retained
+// in the in-memory store (see WAL.Compact for the on-disk crash-safety
+// argument; this adds the in-memory side of it - see the mu field's doc
+// comment for why Put and Compact share a lock). Safe to call at any
+// time, including concurrently with live traffic; it only blocks other
+// Puts for as long as the snapshot-and-rewrite takes, not indefinitely.
+func (s *PersistentStore) Compact() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wal.Compact(s.MemoryStore.AllEntries())
 }
 
 // Close flushes and closes the underlying WAL file. It does not affect

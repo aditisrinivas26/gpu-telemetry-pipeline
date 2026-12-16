@@ -1234,6 +1234,186 @@ image-registry helper, probes); README overhaul; this entry.
 
 ---
 
+## Entry 11 - boundary-case audit: WAL compaction, PVC/StorageClass fallback, shard/replica bounds
+
+**Date:** 2026-12-16
+**Scope:** `internal/store` (new `WAL.Compact`/`MemoryStore.AllEntries`),
+`cmd/api` (new `--wal-compact-interval`), `cmd/streamer` (zero-row
+handling), the Helm chart (new render-time validation, PVC
+`resource-policy: keep`, `NOTES.txt`/`values.yaml` guidance); README;
+this entry.
+
+### Prompt (verbatim)
+
+> Audit and harden the boundary cases in this repository without
+> breaking existing behavior or over-engineering out-of-scope
+> architecture:
+>
+> WAL growth / compaction (internal/store/wal.go): Check how the
+> append-only WAL grows across duplicate/retried writes and evicted
+> samples (--max-samples-per-gpu). Add a clean, safe
+> compaction/checkpoint mechanism (or document/test exact bounds and
+> behavior) that preserves replay ordering, deduplication, and
+> crash-tail tolerance without risking data loss during compaction.
+>
+> StorageClass / PVC fallback (deployments/helm/gpu-telemetry/): Audit
+> PVC provisioning and Recreate rollout behavior when a cluster has no
+> default StorageClass or dynamic provisioner, or when
+> api.persistence.enabled=false is toggled across upgrades. Ensure
+> defaults, chart docs (values.yaml / NOTES.txt), and helm lint --strict
+> / helm template checks are clear and safe.
+>
+> Single-instance & static-shard boundaries (README.md,
+> deployments/helm/gpu-telemetry/, cmd/): Verify that single-replica
+> broker/API constraints, static shard index bounds (1..10), and
+> zero-owned-partition/row edge cases are consistent across code, Helm
+> templates, and documentation.
+>
+> Repository cleanliness & docs sync: Check git/archive hygiene (e.g.,
+> untracked/build artifacts, PROMPTS_LOG.md, README.md, docs/) so
+> everything matches the actual code and test suite.
+
+### What the prompt alone produced
+
+- **WAL compaction, chosen as a real, safe mechanism, not just
+  documentation.** `MemoryStore.AllEntries()` (a new, Reader-interface-
+  external snapshot primitive - deliberately not reachable from the
+  public API) feeds `WAL.Compact(entries)`: write the new contents to a
+  temp file, `fsync`, then `os.Rename` atomically into place, then
+  reopen a fresh append handle and release the old one. `NewPersistent
+  Store` calls it once automatically right after every replay (free -
+  replay already read the whole file), bounding growth across restarts
+  with zero configuration; `cmd/api --wal-compact-interval` (Helm:
+  `api.persistence.compactInterval`, default `1h`) additionally compacts
+  on a timer for long-lived processes. `PersistentStore` gained its own
+  mutex spanning both of `Put`'s steps (WAL append, then memory apply)
+  *and* all of `Compact`, closing the one real race a naive
+  implementation would have (see "Where it fell short" below). Six new
+  tests: shrinks-to-retained, replay-after-compaction matches live
+  state, the automatic post-replay compaction actually fires, a stale
+  `.compact.tmp` from a simulated prior crash doesn't confuse startup,
+  and a concurrent `Put`-vs-`Compact` stress test under `-race` that
+  replays the file afterward to confirm nothing was lost - not just that
+  memory looked right.
+- **PVC/StorageClass fallback: reproduced both failure modes live, not
+  just reasoned through.** Set an explicit nonexistent `storageClassName`
+  on the real minikube cluster: `helm install` succeeded regardless (it
+  only creates objects, doesn't wait), the PVC sat `Pending`, the api pod
+  got `FailedScheduling`/`unbound immediate PersistentVolumeClaims` -
+  exactly the failure mode now documented in `values.yaml` and
+  `NOTES.txt` (printed after every install/upgrade, not just written down
+  somewhere else). Then toggled `api.persistence.enabled=false` on that
+  same broken release and confirmed the documented recovery path actually
+  works (`kubectl get pods` back to `Running`, serving traffic in-memory,
+  no WAL errors) - and, separately, that the PVC survives that toggle
+  *and* a full `helm uninstall` rather than being silently deleted with
+  the telemetry on it, via a new `helm.sh/resource-policy: keep`
+  annotation on `api-pvc.yaml`.
+- **Shard/replica bounds, enforced in one more place than before:** a new
+  `gpu-telemetry.validate` template (`_helpers.tpl`, called from
+  `configmap.yaml` - present in every render, so it fires even under
+  `helm template --show-only <other-file>`, confirmed) `fail`s the
+  render itself if `streamer.replicaCount`/`collector.replicaCount` are
+  outside `[1, 10]` (matching `cmd/streamer`'s/`cmd/collector`'s own
+  `validateShardCount`) or if `api.replicaCount` is ever anything but
+  `1` - a bound nothing at the Go level enforced before, since there's no
+  "shard index" concept on the API side to validate, and the failure mode
+  without it is *silent wrong data* (two unsynchronized in-memory stores
+  behind one Service), not a loud crash. Confirmed all four violation
+  cases actually fail the render, and that validation isn't skippable via
+  `--show-only`.
+- **The zero-owned-shard edge case, made consistent across both tiers.**
+  `cmd/collector` already treated "this shard owns zero partitions" as a
+  valid, non-fatal, idle-forever state; `cmd/streamer` instead called
+  `os.Exit(1)` on "this shard owns zero rows" - a real, reachable
+  misconfiguration (`internal/telemetry.Shard` hashes by `Hostname`, so
+  `streamer.replicaCount` exceeding a CSV's distinct host count
+  deterministically starves some shards), and one that would crash-loop
+  that shard's Deployment forever, since the outcome can never change on
+  retry. Fixed to match the collector's precedent exactly: log, report
+  `/healthz` ready, idle on `ctx.Done()`.
+- README and this entry brought in sync with all of the above
+  (coverage/test-count table re-measured, not estimated; a new
+  "Compaction" subsection; "Known limitations" updated in place for the
+  now-fixed WAL growth, the new PVC keep-policy trade-off, and the
+  StorageClass failure mode; the shard/replica bounds and zero-row-
+  handling consistency called out explicitly in "Trade-offs").
+
+### Where it fell short / required manual intervention
+
+- **A real concurrency bug in the first compaction design, caught by
+  reasoning through the exact interleaving before it shipped, not by a
+  test failing after the fact:** `PersistentStore.Put` is two separate
+  critical sections (`WAL.Append`, independently locked; then
+  `MemoryStore.Put`, independently locked). A `Compact` running
+  concurrently, if it only snapshotted memory under `MemoryStore`'s own
+  lock, could take that snapshot in the gap between those two steps -
+  after an entry was durably appended to the *old* WAL but before it was
+  applied to memory - and then discard that file in favor of a snapshot
+  missing it, losing a write that had already been reported as durable.
+  Fixed by giving `PersistentStore` its own mutex spanning the entirety
+  of `Put` and the entirety of `Compact`, so no `Compact` can ever
+  observe that gap. `TestPersistentStoreConcurrentPutAndCompact` (run
+  under `-race`, replaying the file afterward rather than only checking
+  in-memory state) is the regression test for this specific race, not
+  just for "it doesn't crash".
+- **The StorageClass check could not safely be a `fail`-based Helm
+  validation, only documentation** - the natural instinct (mirroring the
+  `api.replicaCount` validation) would be a `lookup`-based check for a
+  default `StorageClass`, `fail`ing the render if none exists. `lookup`
+  only sees a live cluster; `helm template`/`helm lint --strict` run with
+  no cluster connection at all by default, and there is no reliable way
+  to distinguish "a live cluster that genuinely has zero StorageClasses"
+  (the real failure case) from "an offline render where `lookup` is
+  simply stubbed to empty" (not a failure at all) from the result alone -
+  implementing it anyway would have risked silently breaking this
+  project's own `helm lint --strict`/`helm template` checks, which this
+  prompt explicitly asked to keep "clear and safe". Documented instead
+  (`values.yaml`, `NOTES.txt`), and the failure mode plus its recovery
+  path were both reproduced live to confirm the documentation is
+  actually accurate, not just plausible.
+- **Finding a shard index that actually owns zero rows needed a crafted
+  input, not the project's own sample CSV:** the real 2,470-row CSV has
+  31 distinct hostnames, comfortably more than the 10-shard maximum, so
+  no shard-index/shard-count combination against it ever produces an
+  empty shard - confirmed by actually running all 10 indices against it
+  before concluding a synthetic 2-host CSV was needed to reproduce the
+  case at all (8 of 10 indices came back empty against that one, as
+  expected from the hash distribution).
+- **Verification, run for real, not assumed:**
+  - `go build ./...`, `go vet ./...`, `gofmt -l .` all clean.
+  - `make test`: 138 tests (up from 133), `-race` clean, 72.5% total
+    coverage (precisely re-measured via `go test -json`, per Entry 9's
+    standing correction not to estimate).
+  - `make openapi`: regenerated, zero diff (nothing in this pass touched
+    a swag-annotated handler).
+  - `helm lint --strict` clean; `helm template` checked for all four
+    `gpu-telemetry.validate` failure cases (`api.replicaCount=2`,
+    `streamer.replicaCount=11`, `collector.replicaCount=0`, and the same
+    `api.replicaCount=2` case again with `--show-only` naming an
+    unrelated file, to confirm the check isn't skippable that way) and
+    for `api.persistence.compactInterval` both set and `0`/disabled.
+  - Live, not just `go test`: ran all 10 streamer shard indices against
+    a synthetic 2-host CSV, confirmed the 8 empty ones logged "owns zero
+    rows; idling", stayed running (not exited), reported `/healthz` *and*
+    `/livez` both `200` while idle, and shut down cleanly on `SIGTERM`
+    with a normal "shutting down" log line.
+  - **Live on a real Kubernetes cluster** (minikube, rebuilt images):
+    reproduced the no-StorageClass failure mode exactly as documented
+    (PVC `Pending`, pod `FailedScheduling`), confirmed the documented
+    `--set api.persistence.enabled=false` recovery actually restores
+    service, and confirmed the PVC survives both that toggle and a
+    subsequent `helm uninstall` (had to delete it by hand afterward,
+    exactly as the new documentation says).
+  - `git status --short`: only this pass's intended changes; an explicit
+    sweep (including for stray `*.compact.tmp` files) found nothing
+    stray; no `.git/AUTO_MERGE` or other leftover merge state. Cleaned up
+    a few stray log files this pass had itself left in `/tmp` instead of
+    the session's own scratchpad directory - an oversight in how the
+    live reproduction above was run, not a repository hygiene issue.
+
+---
+
 ## Template for future entries
 
 ```

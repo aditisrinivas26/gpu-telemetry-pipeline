@@ -87,15 +87,37 @@ api:
   # Durably persists every ingested entry to a write-ahead log on this PVC
   # and replays it on startup, so a pod restart doesn't lose telemetry -
   # addressing the single-in-memory-instance "known limitation" (see
-  # README.md). Requires a cluster with a default StorageClass (true for
-  # minikube/kind out of the box); set enabled: false (e.g. --set
-  # api.persistence.enabled=false) to fall back to the original
-  # in-memory-only behavior if your cluster has none, or you simply don't
-  # need telemetry to survive a restart.
+  # README.md).
+  #
+  # Requires a cluster that can actually satisfy this PVC - either a
+  # default StorageClass (true for minikube/kind out of the box) if
+  # storageClassName is left empty below, or an explicit
+  # storageClassName naming one that exists. If neither is true, nothing
+  # fails loudly: `helm install`/`upgrade` succeed (they only create
+  # objects, they don't wait for them), the PVC is created but stays
+  # Pending forever, and the api pod is stuck unschedulable behind it -
+  # `kubectl get pvc,pods -n <namespace>` is how you'd notice. Set
+  # enabled: false (e.g. --set api.persistence.enabled=false) to fall
+  # back to the original in-memory-only behavior instead, on a cluster
+  # with no usable StorageClass or when you simply don't need telemetry
+  # to survive a restart.
+  #
+  # This PVC is annotated "helm.sh/resource-policy: keep" (see
+  # api-pvc.yaml), so toggling enabled back to false later - or a `helm
+  # uninstall` - does not delete it or the telemetry on it; re-enabling
+  # reattaches to the same volume and replays the same data. Deliberately
+  # discarding old telemetry needs an explicit `kubectl delete pvc`, not
+  # just a values change.
   persistence:
     enabled: true
     size: 1Gi
     storageClassName: "" # empty = cluster default
+    # The WAL is already compacted once, for free, every time cmd/api
+    # restarts and replays it (internal/store.NewPersistentStore) - this
+    # additionally compacts on a running interval, for a long-lived
+    # process that doesn't restart often enough for that alone to bound
+    # growth. 0 disables it (only the post-replay compaction happens).
+    compactInterval: 1h
   # Off by default so the documented zero-config curl workflow in
   # README.md keeps working untouched; turn this on before exposing the
   # API past a trusted internal network. apiKey empty + enabled: true

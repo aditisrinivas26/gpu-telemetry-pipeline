@@ -12,6 +12,20 @@ metadata:
   labels:
     {{- include "gpu-telemetry.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
+  annotations:
+    # Without this, Helm deletes this PVC - and the telemetry on it -
+    # the moment it's no longer part of the rendered manifest: either a
+    # `helm uninstall`, or a `helm upgrade --set
+    # api.persistence.enabled=false` (a config toggle, not something an
+    # operator would expect to be destructive). "keep" leaves it (and the
+    # underlying volume, subject to the StorageClass's own reclaim
+    # policy) orphaned-but-intact instead, so re-enabling persistence
+    # later - even in a brand new release - can reattach to the same
+    # volume and replay the same data, and an accidental toggle or
+    # uninstall never silently destroys it. The trade-off: deliberately
+    # deleting old telemetry now means also deleting this PVC by hand
+    # (`kubectl delete pvc`), not just a values change.
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     - ReadWriteOnce

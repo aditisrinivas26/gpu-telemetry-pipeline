@@ -36,3 +36,34 @@ README.md's "Pushing images to a registry" section.
 {{ .image.repository }}:{{ .image.tag }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+gpu-telemetry.validate fails the render with a clear, actionable message
+for the one values combination this chart cannot safely run regardless
+of how it's otherwise configured: more than one api replica. Unlike
+streamer/collector (1-10, enforced by cmd/streamer's/cmd/collector's own
+--shard-count validation too - this is belt-and-suspenders, catching a
+misconfiguration before any pod is even created rather than after it
+crash-loops), api.replicaCount has no such code-level guard, and the
+failure mode without this check is silent, not loud: with
+api.persistence.enabled, a second replica can't schedule at all (two
+pods can't both mount the same ReadWriteOnce PVC); without it, two
+replicas would each hold an independent, unsynchronized in-memory store
+behind one Service, so query results would silently depend on which
+replica happened to answer - see README.md's "Known limitations".
+Called from configmap.yaml (present in every render: `helm lint`, `helm
+install`, and plain `helm template`, including with --show-only naming a
+different file - Helm evaluates the whole chart before filtering output)
+so this can't be skipped by rendering a subset of templates.
+*/}}
+{{- define "gpu-telemetry.validate" -}}
+{{- if ne (int .Values.api.replicaCount) 1 -}}
+{{- fail (printf "api.replicaCount must be exactly 1 (got %d): the API gateway's store (and its WAL, if api.persistence.enabled) has no multi-writer/multi-replica path - see README.md's Known limitations." (int .Values.api.replicaCount)) -}}
+{{- end -}}
+{{- if or (lt (int .Values.streamer.replicaCount) 1) (gt (int .Values.streamer.replicaCount) 10) -}}
+{{- fail (printf "streamer.replicaCount must be between 1 and 10 (got %d) - matches cmd/streamer's own --shard-count validation; see README.md's scale trade-offs." (int .Values.streamer.replicaCount)) -}}
+{{- end -}}
+{{- if or (lt (int .Values.collector.replicaCount) 1) (gt (int .Values.collector.replicaCount) 10) -}}
+{{- fail (printf "collector.replicaCount must be between 1 and 10 (got %d) - matches cmd/collector's own --shard-count validation; see README.md's scale trade-offs." (int .Values.collector.replicaCount)) -}}
+{{- end -}}
+{{- end -}}
