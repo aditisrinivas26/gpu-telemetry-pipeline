@@ -1,0 +1,57 @@
+# The broker is not named in the project's component list (streamer,
+# collector, api) - it's the collector binary running with --role=broker,
+# hosting the custom MQ the other two connect to (see README
+# "Architecture"). It's a single-replica Deployment: it holds the only copy
+# of in-flight, not-yet-acked messages, so running two would split that
+# state, not replicate it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # never run two at once; see rationale above
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: broker
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: broker
+    spec:
+      containers:
+        - name: broker
+          image: "{{ .Values.collector.image.repository }}:{{ .Values.collector.image.tag }}"
+          imagePullPolicy: {{ .Values.collector.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "gpu-telemetry.fullname" . }}-config
+          args:
+            - --role=broker
+            - --listen-addr=:$(BROKER_LISTEN_PORT)
+            - --topic=$(TOPIC)
+            - --partitions=$(PARTITIONS)
+            - --buffer-size=$(BUFFER_SIZE)
+            - --health-addr=:{{ .Values.broker.healthPort }}
+          ports:
+            - name: mq
+              containerPort: {{ .Values.broker.listenPort }}
+            - name: health
+              containerPort: {{ .Values.broker.healthPort }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}

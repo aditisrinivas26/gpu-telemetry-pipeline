@@ -1,0 +1,24 @@
+# Shared pipeline configuration, consumed by every component via envFrom.
+# Values here are read into container env vars; component manifests then
+# reference them in `args` as $(VAR_NAME), which Kubernetes substitutes
+# natively (no shell involved - the runtime images are distroless).
+#
+# The CSV data itself is deliberately NOT in this ConfigMap: our sample
+# files are ~1MB each, which is at/over the practical size ceiling for a
+# single ConfigMap object (etcd's default max request size is ~1.5MB
+# including metadata, and 1MiB is the conventional soft limit) - baking the
+# CSV into the streamer image (see deployments/docker/Dockerfile.streamer)
+# avoids that risk entirely. See README "Known limitations".
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-config
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+data:
+  TOPIC: {{ .Values.pipeline.topic | quote }}
+  PARTITIONS: {{ .Values.pipeline.partitions | quote }}
+  BUFFER_SIZE: {{ .Values.pipeline.bufferSize | quote }}
+  STREAM_INTERVAL: {{ .Values.pipeline.interval | quote }}
+  BROKER_LISTEN_PORT: {{ .Values.broker.listenPort | quote }}
+  API_PORT: {{ .Values.api.port | quote }}

@@ -1,0 +1,67 @@
+# Renders one single-replica Deployment per shard (collector.replicaCount,
+# 1-10) for the same reason as streamer-deployment.yaml: each shard needs a
+# distinct, stable --shard-index baked into its args so internal/mq.
+# AssignPartitions gives it a disjoint slice of the broker topic's
+# partitions, with the index known at render time rather than derived from
+# a StatefulSet pod ordinal at runtime.
+{{- $fullname := include "gpu-telemetry.fullname" . }}
+{{- $cfgName := printf "%s-config" $fullname }}
+{{- $brokerSvc := printf "%s-broker" $fullname }}
+{{- $apiSvc := printf "%s-api" $fullname }}
+{{- range $i := until (int .Values.collector.replicaCount) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-collector-{{ $i }}
+  labels:
+    {{- include "gpu-telemetry.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: collector
+    app.kubernetes.io/shard: "{{ $i }}"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: collector
+      app.kubernetes.io/shard: "{{ $i }}"
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: collector
+        app.kubernetes.io/shard: "{{ $i }}"
+    spec:
+      containers:
+        - name: collector
+          image: "{{ $.Values.collector.image.repository }}:{{ $.Values.collector.image.tag }}"
+          imagePullPolicy: {{ $.Values.collector.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ $cfgName }}
+          args:
+            - --role=collector
+            - --broker-addr={{ $brokerSvc }}:$(BROKER_LISTEN_PORT)
+            - --api-addr=http://{{ $apiSvc }}:$(API_PORT)
+            - --topic=$(TOPIC)
+            - --partitions=$(PARTITIONS)
+            - --buffer-size=$(BUFFER_SIZE)
+            - --shard-index={{ $i }}
+            - --shard-count={{ $.Values.collector.replicaCount }}
+            - --collector-id={{ $fullname }}-collector-{{ $i }}
+            - --health-addr=:{{ $.Values.collector.healthPort }}
+          ports:
+            - name: health
+              containerPort: {{ $.Values.collector.healthPort }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+          resources:
+            {{- toYaml $.Values.collector.resources | nindent 12 }}
+{{- end }}

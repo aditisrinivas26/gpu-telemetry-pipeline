@@ -1,0 +1,66 @@
+# Pipeline-wide settings, rendered into a ConfigMap (templates/configmap.yaml)
+# and consumed by every component via envFrom + Kubernetes' native $(VAR)
+# argument substitution - no shell required, which matters because the
+# runtime images are distroless and have none.
+pipeline:
+  topic: gpu-telemetry
+  partitions: 10
+  bufferSize: 256
+  interval: 1s
+
+# The broker hosts the custom message queue that connects streamers to
+# collectors. It runs as a single-replica Deployment (it holds the only
+# copy of in-flight, not-yet-acked messages) addressed by collectors and
+# streamers via its ClusterIP Service name. There is no separate broker
+# binary/image - it reuses the collector image with --role=broker (see
+# README "Architecture"), so it has no image block of its own below.
+broker:
+  listenPort: 9090
+  healthPort: 8081
+  resources: {}
+
+# Streamers simulate DCGM exporters replaying data/dcgm_metrics_*.csv
+# (baked into the streamer image). replicaCount can be scaled from 1-10;
+# templates/streamer-deployment.yaml renders one single-replica Deployment
+# per shard, with --shard-index baked in at render time, so each shard
+# streams a disjoint, deterministic (hashed-by-hostname) slice of the CSV
+# with no coordination needed at runtime.
+streamer:
+  replicaCount: 3
+  csvPath: /data/dcgm_metrics_20261216_current_date.csv
+  loop: true
+  healthPort: 8081
+  image:
+    repository: gpu-telemetry-streamer
+    tag: latest
+    pullPolicy: IfNotPresent
+  resources: {}
+
+# Collectors consume the broker's topic and forward parsed telemetry to the
+# API gateway's ingest endpoint. replicaCount can be scaled from 1-10, same
+# one-Deployment-per-shard approach as the streamer.
+collector:
+  replicaCount: 3
+  healthPort: 8081
+  image:
+    repository: gpu-telemetry-collector
+    tag: latest
+    pullPolicy: IfNotPresent
+  resources: {}
+
+# The API gateway owns the queryable store and serves the public REST API.
+# It is not horizontally scaled in this exercise (the in-memory store lives
+# in a single process) - see README "Known limitations".
+api:
+  replicaCount: 1
+  port: 8080
+  # Per-GPU retention cap (oldest samples are evicted beyond this); keeps a
+  # long-running API process's memory bounded regardless of stream volume.
+  maxSamplesPerGPU: 10000
+  service:
+    type: ClusterIP
+  image:
+    repository: gpu-telemetry-api
+    tag: latest
+    pullPolicy: IfNotPresent
+  resources: {}

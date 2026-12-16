@@ -1,0 +1,78 @@
+# Local, single-host demonstration of the full pipeline: one broker, two
+# collector shards, two streamer shards, and the API gateway. Not used by
+# Kubernetes/Helm (see deployments/helm) - this is purely for `docker compose
+# up` style manual testing.
+#
+# Run from the repo root: docker compose -f deployments/docker/docker-compose.yml up --build
+services:
+  broker:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.collector
+    command: ["--role=broker", "--listen-addr=:9090", "--partitions=4"]
+    ports:
+      - "9090:9090"
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.api
+    command: ["--addr=:8080"]
+    ports:
+      - "8080:8080"
+
+  collector-0:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.collector
+    command:
+      - "--role=collector"
+      - "--broker-addr=broker:9090"
+      - "--api-addr=http://api:8080"
+      - "--shard-index=0"
+      - "--shard-count=2"
+      - "--collector-id=collector-0"
+    depends_on:
+      - broker
+      - api
+
+  collector-1:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.collector
+    command:
+      - "--role=collector"
+      - "--broker-addr=broker:9090"
+      - "--api-addr=http://api:8080"
+      - "--shard-index=1"
+      - "--shard-count=2"
+      - "--collector-id=collector-1"
+    depends_on:
+      - broker
+      - api
+
+  streamer-0:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.streamer
+    command:
+      - "--broker-addr=broker:9090"
+      - "--shard-index=0"
+      - "--shard-count=2"
+      - "--interval=200ms"
+      - "--streamer-id=streamer-0"
+    depends_on:
+      - broker
+
+  streamer-1:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.streamer
+    command:
+      - "--broker-addr=broker:9090"
+      - "--shard-index=1"
+      - "--shard-count=2"
+      - "--interval=200ms"
+      - "--streamer-id=streamer-1"
+    depends_on:
+      - broker

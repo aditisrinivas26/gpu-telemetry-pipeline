@@ -1,0 +1,438 @@
+{
+    "schemes": [
+        "http"
+    ],
+    "swagger": "2.0",
+    "info": {
+        "description": "Query GPU inventory and telemetry collected by the pipeline's streamers/collectors.",
+        "title": "Elastic GPU Telemetry Pipeline API",
+        "contact": {},
+        "version": "1.0.0"
+    },
+    "basePath": "/",
+    "paths": {
+        "/api/v1/fleet/summary": {
+            "get": {
+                "description": "Return a fleet-wide overview: total GPUs, total hosts, total samples, breakdowns by hostname and model_name, and hotspots (highest latest value) for key metrics.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "fleet"
+                ],
+                "summary": "Fleet-wide overview",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/store.FleetSummary"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/gpus": {
+            "get": {
+                "description": "Return every GPU for which telemetry data is available, optionally filtered by hostname and/or model_name.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gpus"
+                ],
+                "summary": "List all GPUs",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Exact hostname filter",
+                        "name": "hostname",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact model_name filter",
+                        "name": "model_name",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/store.GPU"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/gpus/{id}/summary": {
+            "get": {
+                "description": "Return per-metric statistics (count, min, max, avg, latest_value, latest_timestamp) for one GPU, optionally restricted to an inclusive [start_time, end_time] window and/or an exact metric_name.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gpus"
+                ],
+                "summary": "Per-GPU metric statistics",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "GPU uuid, or gpu_id if it unambiguously identifies one GPU",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Inclusive RFC3339 lower bound",
+                        "name": "start_time",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Inclusive RFC3339 upper bound",
+                        "name": "end_time",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact metric name filter, e.g. DCGM_FI_DEV_GPU_UTIL",
+                        "name": "metric_name",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/store.GPUSummary"
+                        }
+                    },
+                    "400": {
+                        "description": "invalid id, start_time or end_time",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "no telemetry recorded for this GPU",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "id is a gpu_id shared by more than one GPU; query by uuid instead",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/gpus/{id}/telemetry": {
+            "get": {
+                "description": "Return telemetry entries for a specific GPU, ordered by time, optionally restricted to an inclusive [start_time, end_time] window (RFC3339 / ISO-8601), an exact metric_name, and/or the oldest-first limit entries.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gpus"
+                ],
+                "summary": "Query telemetry by GPU",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "GPU uuid, or gpu_id if it unambiguously identifies one GPU",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Inclusive RFC3339 lower bound",
+                        "name": "start_time",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Inclusive RFC3339 upper bound",
+                        "name": "end_time",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact metric name filter, e.g. DCGM_FI_DEV_GPU_UTIL",
+                        "name": "metric_name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Max number of entries to return (must be a positive integer)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/store.Entry"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "invalid id, start_time, end_time, or limit",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "no telemetry recorded for this GPU",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "id is a gpu_id shared by more than one GPU; query by uuid instead",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/apiserver.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/healthz": {
+            "get": {
+                "description": "Liveness/readiness probe endpoint.",
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "ops"
+                ],
+                "summary": "Health check",
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "definitions": {
+        "apiserver.ErrorResponse": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "type": "string",
+                    "example": "gpu not found"
+                }
+            }
+        },
+        "store.Entry": {
+            "type": "object",
+            "properties": {
+                "container": {
+                    "type": "string"
+                },
+                "device": {
+                    "type": "string"
+                },
+                "gpu_id": {
+                    "type": "string"
+                },
+                "hostname": {
+                    "type": "string"
+                },
+                "labels_raw": {
+                    "type": "string"
+                },
+                "metric_name": {
+                    "type": "string"
+                },
+                "model_name": {
+                    "type": "string"
+                },
+                "namespace": {
+                    "type": "string"
+                },
+                "pod": {
+                    "type": "string"
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "uuid": {
+                    "type": "string"
+                },
+                "value": {
+                    "type": "number"
+                }
+            }
+        },
+        "store.FleetSummary": {
+            "type": "object",
+            "properties": {
+                "by_hostname": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer"
+                    }
+                },
+                "by_model_name": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer"
+                    }
+                },
+                "hotspots": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/store.Hotspot"
+                    }
+                },
+                "total_gpus": {
+                    "type": "integer"
+                },
+                "total_hosts": {
+                    "type": "integer"
+                },
+                "total_samples": {
+                    "type": "integer"
+                }
+            }
+        },
+        "store.GPU": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string"
+                },
+                "first_seen": {
+                    "type": "string"
+                },
+                "gpu_id": {
+                    "type": "string"
+                },
+                "hostname": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "last_seen": {
+                    "type": "string"
+                },
+                "model_name": {
+                    "type": "string"
+                },
+                "sample_count": {
+                    "type": "integer"
+                },
+                "uuid": {
+                    "type": "string"
+                }
+            }
+        },
+        "store.GPUSummary": {
+            "type": "object",
+            "properties": {
+                "gpu": {
+                    "$ref": "#/definitions/store.GPU"
+                },
+                "metrics": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/store.MetricStats"
+                    }
+                }
+            }
+        },
+        "store.Hotspot": {
+            "type": "object",
+            "properties": {
+                "gpu_id": {
+                    "type": "string"
+                },
+                "gpu_uuid": {
+                    "type": "string"
+                },
+                "hostname": {
+                    "type": "string"
+                },
+                "metric_name": {
+                    "type": "string"
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "value": {
+                    "type": "number"
+                }
+            }
+        },
+        "store.MetricStats": {
+            "type": "object",
+            "properties": {
+                "avg": {
+                    "type": "number"
+                },
+                "count": {
+                    "type": "integer"
+                },
+                "latest_timestamp": {
+                    "type": "string"
+                },
+                "latest_value": {
+                    "type": "number"
+                },
+                "max": {
+                    "type": "number"
+                },
+                "metric_name": {
+                    "type": "string"
+                },
+                "min": {
+                    "type": "number"
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+# Renders one single-replica Deployment per shard (streamer.replicaCount,
+# 1-10) instead of one Deployment scaled to N replicas, because each shard
+# needs a distinct, stable --shard-index baked into its args: internal/
+# telemetry.Shard hashes each row's Hostname to decide which shard streams
+# it, so every shard must know its own index deterministically. Baking the
+# index in at `helm template`/`helm install` time (rather than deriving it
+# at runtime from a StatefulSet pod ordinal) means this chart has no
+# dependency on any particular Kubernetes version's downward-API surface.
+{{- $fullname := include "gpu-telemetry.fullname" . }}
+{{- $cfgName := printf "%s-config" $fullname }}
+{{- $brokerSvc := printf "%s-broker" $fullname }}
+{{- range $i := until (int .Values.streamer.replicaCount) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-streamer-{{ $i }}
+  labels:
+    {{- include "gpu-telemetry.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: streamer
+    app.kubernetes.io/shard: "{{ $i }}"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: streamer
+      app.kubernetes.io/shard: "{{ $i }}"
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: streamer
+        app.kubernetes.io/shard: "{{ $i }}"
+    spec:
+      containers:
+        - name: streamer
+          image: "{{ $.Values.streamer.image.repository }}:{{ $.Values.streamer.image.tag }}"
+          imagePullPolicy: {{ $.Values.streamer.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ $cfgName }}
+          args:
+            - --csv={{ $.Values.streamer.csvPath }}
+            - --broker-addr={{ $brokerSvc }}:$(BROKER_LISTEN_PORT)
+            - --topic=$(TOPIC)
+            - --interval=$(STREAM_INTERVAL)
+            - --loop={{ $.Values.streamer.loop }}
+            - --shard-index={{ $i }}
+            - --shard-count={{ $.Values.streamer.replicaCount }}
+            - --streamer-id={{ $fullname }}-streamer-{{ $i }}
+            - --health-addr=:{{ $.Values.streamer.healthPort }}
+          ports:
+            - name: health
+              containerPort: {{ $.Values.streamer.healthPort }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+          resources:
+            {{- toYaml $.Values.streamer.resources | nindent 12 }}
+{{- end }}

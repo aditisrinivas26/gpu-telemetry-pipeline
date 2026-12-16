@@ -1,0 +1,18 @@
+### build stage ###############################################################
+FROM golang:1.23-alpine AS build
+WORKDIR /src
+
+COPY go.mod ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/streamer ./cmd/streamer
+
+### runtime stage ##############################################################
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/streamer /usr/local/bin/streamer
+COPY --from=build /src/data /data
+
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/streamer"]
+CMD ["--csv=/data/dcgm_metrics_20261216_current_date.csv"]

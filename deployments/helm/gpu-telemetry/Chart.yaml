@@ -1,0 +1,6 @@
+apiVersion: v2
+name: gpu-telemetry
+description: Elastic GPU Telemetry Pipeline - custom message queue, streamer, collector and API gateway
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
