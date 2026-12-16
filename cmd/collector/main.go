@@ -8,9 +8,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -35,9 +37,15 @@ func main() {
 		shardCount  = flag.Int("shard-count", 1, "total number of collector instances sharing the topic (max 10)")
 		apiAddr     = flag.String("api-addr", "http://localhost:8080", "cmd/api base URL entries are forwarded to")
 		collectorID = flag.String("collector-id", "", "identifier for this collector instance (defaults to hostname)")
-		healthAddr  = flag.String("health-addr", "", "if set, serve GET /healthz on this address (200 once ready, 503 until then)")
+		healthAddr  = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
 	)
 	flag.Parse()
+
+	// A JSON handler, not the default text one: structured fields (role,
+	// collector_id, partition, err, ...) are what make logs queryable at
+	// real scale (by the exact field that matters) rather than grepped by
+	// substring, which is all a plain log.Printf message supports.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	if *collectorID == "" {
 		host, _ := os.Hostname()
@@ -46,7 +54,8 @@ func main() {
 
 	health, err := healthz.Start(*healthAddr)
 	if err != nil {
-		log.Fatalf("collector: start health server on %s: %v", *healthAddr, err)
+		slog.Error("start health server failed", "health_addr", *healthAddr, "err", err)
+		os.Exit(1)
 	}
 	defer health.Close()
 
@@ -55,11 +64,13 @@ func main() {
 		runBroker(*listenAddr, *topic, *partitions, *bufferSize, health)
 	case "collector":
 		if err := validateShardCount(*shardCount); err != nil {
-			log.Fatalf("collector: %v", err)
+			slog.Error("invalid --shard-count", "err", err)
+			os.Exit(1)
 		}
 		runCollector(*collectorID, *brokerAddr, *topic, *partitions, *bufferSize, *shardIndex, *shardCount, *apiAddr, health)
 	default:
-		log.Fatalf("collector: %v", validateRole(*role))
+		slog.Error("invalid --role", "err", validateRole(*role))
+		os.Exit(1)
 	}
 }
 
@@ -94,7 +105,7 @@ func validateRole(role string) error {
 // the broker is already listening (the first attempt still succeeds
 // immediately) and avoids the crash-loop entirely otherwise; ctx
 // cancellation (SIGINT/SIGTERM) still interrupts the wait right away.
-func dialBrokerWithRetry(ctx context.Context, addr, label string) (*mq.Client, error) {
+func dialBrokerWithRetry(ctx context.Context, addr, label string, health *healthz.Server) (*mq.Client, error) {
 	const (
 		initialBackoff = 200 * time.Millisecond
 		maxBackoff     = 5 * time.Second
@@ -107,7 +118,13 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string) (*mq.Client, e
 			return client, nil
 		}
 		attempt++
-		log.Printf("%s: connect to broker %s (attempt %d): %v; retrying in %s", label, addr, attempt, err, backoff)
+		// Retrying is forward progress, not a hang: a waiting-out-an-outage
+		// process must keep /livez healthy even while /healthz correctly
+		// reports not-ready, or a liveness probe watching the wrong signal
+		// would kill it mid-retry (see internal/healthz's DefaultLivenessWindow
+		// doc comment).
+		health.Beat()
+		slog.Warn("connect to broker failed, retrying", "component", label, "broker_addr", addr, "attempt", attempt, "retry_in", backoff, "err", err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -122,40 +139,66 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string) (*mq.Client, e
 
 func runBroker(listenAddr, topic string, partitions, bufferSize int, health *healthz.Server) {
 	broker := mq.NewBroker()
-	if _, err := broker.CreateTopic(topic, partitions, bufferSize); err != nil {
-		log.Fatalf("broker: create topic %q: %v", topic, err)
+	topicHandle, err := broker.CreateTopic(topic, partitions, bufferSize)
+	if err != nil {
+		slog.Error("create topic failed", "topic", topic, "err", err)
+		os.Exit(1)
 	}
 
 	server, err := mq.Listen(listenAddr, broker, partitions, bufferSize)
 	if err != nil {
-		log.Fatalf("broker: listen on %s: %v", listenAddr, err)
+		slog.Error("listen failed", "listen_addr", listenAddr, "err", err)
+		os.Exit(1)
 	}
-	log.Printf("broker: listening on %s, topic %q with %d partitions", server.Addr(), topic, partitions)
+	slog.Info("broker listening", "addr", server.Addr(), "topic", topic, "partitions", partitions)
 	health.SetReady(true)
+	// Surfaces internal/mq's per-partition counters (buffered/capacity/
+	// delivered/acked/nacked/dropped), built for exactly this but never
+	// previously wired to anything an operator could see.
+	health.Handle("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(topicHandle.Stats())
+	})
+	// The broker is a reactive server (accept + serve RPCs), not a loop
+	// over rows/messages like cmd/streamer/cmd/collector, so there's no
+	// single natural per-iteration call site for Beat(); a ticker still
+	// catches the liveness probe's actual purpose (the Go runtime itself
+	// wedging solid) since that would stop this ticker goroutine firing
+	// too. See internal/healthz.StartSelfBeat's doc comment.
+	health.StartSelfBeat(healthz.DefaultLivenessWindow / 3)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	<-ctx.Done()
 
-	log.Printf("broker: shutting down")
+	slog.Info("broker shutting down")
 	health.SetReady(false)
 	if err := server.Close(); err != nil {
-		log.Printf("broker: close: %v", err)
+		slog.Warn("broker close failed", "err", err)
 	}
 	_ = broker.Close()
 }
 
 func runCollector(collectorID, brokerAddr, topic string, partitions, bufferSize, shardIndex, shardCount int, apiAddr string, health *healthz.Server) {
+	log := slog.With("component", "collector", "collector_id", collectorID)
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// A floor under consumePartition's explicit per-fetch-attempt Beat()
+	// below: consumer.Next long-polls the broker in an internal loop that
+	// can legitimately run for a long time with no return whenever a
+	// partition is genuinely idle, which would otherwise read as
+	// "stalled" rather than "fine, just quiet". See StartSelfBeat's doc
+	// comment.
+	health.StartSelfBeat(healthz.DefaultLivenessWindow / 3)
 
 	writer := store.NewHTTPWriter(apiAddr, 5*time.Second)
 	var processed, malformed, writeErrors int64
 	var mu sync.Mutex
 
-	client, err := dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID))
+	client, err := dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID), health)
 	if err != nil {
-		log.Printf("collector[%s]: gave up waiting for broker %s: %v", collectorID, brokerAddr, err)
+		log.Warn("gave up waiting for broker", "broker_addr", brokerAddr, "err", err)
 		return
 	}
 
@@ -181,28 +224,29 @@ func runCollector(collectorID, brokerAddr, topic string, partitions, bufferSize,
 			// was cancelled, in which case dialBrokerWithRetry itself will
 			// immediately fail below), so that still exits via Fatalf.
 			if mq.IsConnectionLost(err) && ctx.Err() == nil {
-				log.Printf("collector[%s]: broker connection lost while ensuring topic %q; reconnecting", collectorID, topic)
+				log.Warn("broker connection lost while ensuring topic; reconnecting", "topic", topic)
 				health.SetReady(false)
 				_ = client.Close()
-				client, err = dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID))
+				client, err = dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID), health)
 				if err != nil {
 					break // ctx cancelled while waiting to reconnect
 				}
 				continue
 			}
-			log.Fatalf("collector[%s]: ensure topic %q: %v", collectorID, topic, err)
+			log.Error("ensure topic failed", "topic", topic, "err", err)
+			os.Exit(1)
 		}
 		health.SetReady(true)
 
 		assigned := mq.AssignPartitions(numPartitions, shardIndex, shardCount)
 		if len(assigned) == 0 {
-			log.Printf("collector[%s]: shard %d/%d owns zero of %d partitions; idling", collectorID, shardIndex, shardCount, numPartitions)
+			log.Info("owns zero partitions; idling", "shard_index", shardIndex, "shard_count", shardCount, "num_partitions", numPartitions)
 			<-ctx.Done()
 			_ = client.Close()
 			health.SetReady(false)
 			return
 		}
-		log.Printf("collector[%s]: consuming partitions %v of topic %q (%d total)", collectorID, assigned, topic, numPartitions)
+		log.Info("consuming partitions", "partitions", assigned, "topic", topic, "num_partitions", numPartitions)
 
 		var wg sync.WaitGroup
 		for _, partition := range assigned {
@@ -211,7 +255,7 @@ func runCollector(collectorID, brokerAddr, topic string, partitions, bufferSize,
 				defer wg.Done()
 				consumerID := fmt.Sprintf("%s-p%d", collectorID, partition)
 				consumer := client.NewConsumer(topic, partition, consumerID)
-				_ = consumePartition(ctx, consumer, writer, collectorID, &mu, &processed, &malformed, &writeErrors)
+				_ = consumePartition(ctx, consumer, writer, log, health, &mu, &processed, &malformed, &writeErrors)
 			}(partition)
 		}
 		wg.Wait()
@@ -225,15 +269,15 @@ func runCollector(collectorID, brokerAddr, topic string, partitions, bufferSize,
 		// Every consumePartition call above returned nil only when
 		// ctx.Err() != nil (handled above), so reaching here means at
 		// least one of them returned a connection-lost error instead.
-		log.Printf("collector[%s]: broker connection lost; reconnecting", collectorID)
+		log.Warn("broker connection lost; reconnecting")
 		health.SetReady(false)
-		client, err = dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID))
+		client, err = dialBrokerWithRetry(ctx, brokerAddr, fmt.Sprintf("collector[%s]", collectorID), health)
 		if err != nil {
 			break // ctx cancelled while waiting to reconnect
 		}
 	}
 
-	log.Printf("collector[%s]: shutting down (processed=%d malformed=%d write_errors=%d)", collectorID, processed, malformed, writeErrors)
+	log.Info("shutting down", "processed", processed, "malformed", malformed, "write_errors", writeErrors)
 }
 
 // consumePartition drains one partition until ctx is cancelled (returns
@@ -249,8 +293,10 @@ func runCollector(collectorID, brokerAddr, topic string, partitions, bufferSize,
 // bad record (logged, counted) without crashing the collector or
 // livelocking the partition. Nack is reserved for genuinely transient
 // failures (a store write that might succeed on retry).
-func consumePartition(ctx context.Context, consumer *mq.RemoteConsumer, writer store.Writer, collectorID string, mu *sync.Mutex, processed, malformed, writeErrors *int64) error {
+func consumePartition(ctx context.Context, consumer *mq.RemoteConsumer, writer store.Writer, log *slog.Logger, health *healthz.Server, mu *sync.Mutex, processed, malformed, writeErrors *int64) error {
+	log = log.With("partition", consumer.Partition())
 	for {
+		health.Beat() // every fetch attempt, success or not, is forward progress
 		msg, err := consumer.Next(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -259,13 +305,13 @@ func consumePartition(ctx context.Context, consumer *mq.RemoteConsumer, writer s
 			if mq.IsConnectionLost(err) {
 				return err
 			}
-			log.Printf("collector[%s]: fetch partition %d: %v", collectorID, consumer.Partition(), err)
+			log.Warn("fetch failed", "err", err)
 			continue
 		}
 
 		row, err := telemetry.DecodeRow(msg.Value)
 		if err != nil {
-			log.Printf("collector[%s]: dropping malformed message on partition %d: %v", collectorID, msg.Partition, err)
+			log.Warn("dropping malformed message", "err", err)
 			mu.Lock()
 			*malformed++
 			mu.Unlock()
@@ -277,7 +323,7 @@ func consumePartition(ctx context.Context, consumer *mq.RemoteConsumer, writer s
 
 		entry, err := store.ParseEntry(row)
 		if err != nil {
-			log.Printf("collector[%s]: dropping malformed row on partition %d (gpu_id=%s): %v", collectorID, msg.Partition, row.GPUID, err)
+			log.Warn("dropping malformed row", "gpu_id", row.GPUID, "err", err)
 			mu.Lock()
 			*malformed++
 			mu.Unlock()
@@ -293,7 +339,7 @@ func consumePartition(ctx context.Context, consumer *mq.RemoteConsumer, writer s
 
 		ackCtx, ackCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if putErr != nil {
-			log.Printf("collector[%s]: store write failed for gpu %s: %v", collectorID, entry.UUID, putErr)
+			log.Warn("store write failed", "gpu_uuid", entry.UUID, "err", putErr)
 			mu.Lock()
 			*writeErrors++
 			mu.Unlock()

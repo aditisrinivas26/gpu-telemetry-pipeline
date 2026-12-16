@@ -15,7 +15,55 @@ import (
 
 func newTestServer() (http.Handler, *store.MemoryStore) {
 	s := store.NewMemoryStore()
-	return New(s, s), s
+	return New(s, s, ""), s
+}
+
+// TestAPIKeyRequiredWhenConfigured is the regression test for the public
+// read endpoints' opt-in auth: a request with no (or the wrong) X-API-Key
+// must be rejected once an apiKey is configured, a correct one must still
+// work, the internal ingest endpoint must stay reachable without one
+// either way (see requireAPIKey's doc comment for why), and - critically -
+// configuring no apiKey at all (every other test in this file) must keep
+// behaving exactly as if this feature didn't exist.
+func TestAPIKeyRequiredWhenConfigured(t *testing.T) {
+	s := store.NewMemoryStore()
+	handler := New(s, s, "secret-key")
+
+	get := func(apiKey string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/gpus", nil)
+		if apiKey != "" {
+			req.Header.Set("X-API-Key", apiKey)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := get(""); code != http.StatusUnauthorized {
+		t.Fatalf("want 401 with no X-API-Key, got %d", code)
+	}
+	if code := get("wrong-key"); code != http.StatusUnauthorized {
+		t.Fatalf("want 401 with a wrong X-API-Key, got %d", code)
+	}
+	if code := get("secret-key"); code != http.StatusOK {
+		t.Fatalf("want 200 with the correct X-API-Key, got %d", code)
+	}
+
+	// The internal ingest endpoint and /healthz must stay reachable with
+	// no key at all, even though an apiKey is configured.
+	ingestReq := httptest.NewRequest(http.MethodPost, "/internal/v1/telemetry", strings.NewReader(
+		`{"timestamp":"2026-12-16T20:00:00Z","metric_name":"m","uuid":"gpu-1","gpu_id":"0","hostname":"h","value":1}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, ingestReq)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("want the internal ingest endpoint to stay unauthenticated, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want /healthz to stay unauthenticated, got %d", rec.Code)
+	}
 }
 
 func TestListGPUsEmpty(t *testing.T) {
@@ -547,5 +595,22 @@ func TestHealthz(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rec.Code)
+	}
+}
+
+// TestLivezCallsIntoTheStore is the regression test for /healthz's gap:
+// it never touches the store, so it can't catch a wedged store lock. This
+// just confirms /livez does call into the store and reports success on
+// the happy path (store.ListFilter{} lists everything); the failure path
+// (a lock that never returns) isn't something a unit test can safely
+// exercise without actually deadlocking a goroutine.
+func TestLivezCallsIntoTheStore(t *testing.T) {
+	handler, _ := newTestServer()
+
+	req := httptest.NewRequest(http.MethodGet, "/livez", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

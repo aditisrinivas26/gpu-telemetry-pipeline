@@ -7,33 +7,82 @@ metadata:
     app.kubernetes.io/component: api
 spec:
   replicas: {{ .Values.api.replicaCount }}
+  {{- if .Values.api.persistence.enabled }}
+  strategy:
+    type: Recreate # see api-pvc.yaml: a ReadWriteOnce volume can't attach
+    # to a new pod until the old one releases it, so a rolling update
+    # would otherwise leave the new pod stuck Pending indefinitely.
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: api
   template:
     metadata:
+      # No checksum/config annotation here: unlike broker/collector/
+      # streamer, cmd/api takes no envFrom from the shared ConfigMap (its
+      # settings are all CLI flags), so there's nothing for a ConfigMap
+      # change to silently fail to apply to it.
       labels:
         {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: api
     spec:
+      {{- if .Values.api.persistence.enabled }}
+      # The distroless nonroot runtime image runs as uid/gid 65532 (see
+      # deployments/docker/Dockerfile.api); a freshly provisioned PVC is
+      # otherwise mounted root-owned, so without fsGroup the container
+      # would get a permission-denied writing its WAL file the moment
+      # persistence is actually exercised, not at build/lint time.
+      securityContext:
+        fsGroup: 65532
+      {{- end }}
       containers:
         - name: api
-          image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+          image: "{{ include "gpu-telemetry.image" (dict "image" .Values.api.image "global" .Values.global) }}"
           imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          {{- if .Values.api.auth.enabled }}
+          env:
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "gpu-telemetry.fullname" . }}-api-auth
+                  key: api-key
+          {{- end }}
           args:
             - --addr=:{{ .Values.api.port }}
             - --max-samples-per-gpu={{ .Values.api.maxSamplesPerGPU }}
+            {{- if .Values.api.persistence.enabled }}
+            - --wal-path=/data/telemetry.wal
+            {{- end }}
+            {{- if .Values.api.auth.enabled }}
+            - --api-key=$(API_KEY)
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.api.port }}
+          {{- if .Values.api.persistence.enabled }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          {{- end }}
+          # readinessProbe (/healthz, a cheap "is the listener up" check)
+          # and livenessProbe (/livez, which actually calls into the
+          # store) are deliberately different endpoints: /healthz would
+          # still report "ok" even if the store's internal lock were
+          # wedged, since it never touches the store at all.
           readinessProbe:
             httpGet:
               path: /healthz
               port: http
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: http
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
+      {{- if .Values.api.persistence.enabled }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "gpu-telemetry.fullname" . }}-api-data
+      {{- end }}

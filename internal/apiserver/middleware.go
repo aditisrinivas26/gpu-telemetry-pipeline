@@ -1,7 +1,7 @@
 package apiserver
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -27,6 +27,6 @@ func withRequestLogging(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
-		log.Printf("apiserver: %s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, time.Since(start))
+		slog.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(start))
 	})
 }

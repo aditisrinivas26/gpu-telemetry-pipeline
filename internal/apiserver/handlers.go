@@ -1,10 +1,11 @@
 package apiserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -177,6 +178,33 @@ func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("ok"))
 }
 
+// livez godoc
+//
+//	@Summary		Liveness check
+//	@Description	Deeper than /healthz: actually calls into the store, rather than just confirming the HTTP listener is up. /healthz would still report "ok" even if the store's internal lock were wedged, since it never touches the store at all; this does, so a livenessProbe here (unlike one on /healthz) can actually observe that specific hang - via this request simply never completing, since MemoryStore's lock itself isn't ctx-aware, so the probe's own timeoutSeconds (not this handler) is what bounds the wait.
+//	@Tags			ops
+//	@Produce		plain
+//	@Success		200	{string}	string	"alive"
+//	@Failure		503	{string}	string	"stalled"
+//	@Router			/livez [get]
+func (s *server) livez(w http.ResponseWriter, r *http.Request) {
+	// ctx is passed through for API consistency with every other reader
+	// call, but MemoryStore's lock isn't itself ctx-aware (an uncontended
+	// RLock is effectively instant, so it's never needed one); a genuine
+	// deadlock here blocks this handler until the probe's own
+	// timeoutSeconds gives up, which is what actually bounds it.
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := s.reader.ListGPUs(ctx, store.ListFilter{}); err != nil {
+		slog.Warn("livez: store did not answer within the bound", "err", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("stalled"))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("alive"))
+}
+
 // writeQueryError maps the store's sentinel errors (shared by Query and
 // Summary) onto their documented HTTP status codes.
 func writeQueryError(w http.ResponseWriter, err error) {
@@ -247,7 +275,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(body); err != nil {
-		log.Printf("apiserver: encode response: %v", err)
+		slog.Warn("encode response failed", "err", err)
 	}
 }
 

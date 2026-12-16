@@ -1060,6 +1060,180 @@ test), `.git` bookkeeping cleanup; a third live Kubernetes E2E pass.
 
 ---
 
+## Entry 10 - production readiness: persistence, real liveness, structured logging, Helm hardening, optional auth
+
+**Date:** 2026-12-16
+**Scope:** `internal/store` (new WAL/`PersistentStore`), `internal/healthz`
+(new `Beat`/`StartSelfBeat`/`Handle`), `internal/apiserver` (new `/livez`,
+new optional API-key auth), `cmd/*` (slog migration, new flags), the
+entire Helm chart (resources, PDBs, checksum annotations, PVC, Secret,
+image-registry helper, probes); README overhaul; this entry.
+
+### Prompt (verbatim)
+
+> [Following a review that assessed the project against the assignment
+> PDF and found it fully satisfies every stated requirement, but is not
+> production-ready as-is: no persistent store (an in-memory restart loses
+> everything), `livenessProbe` had been removed entirely rather than
+> given a real signal, plain `log.Printf` instead of structured logging,
+> `internal/mq`'s `Stats()` never exposed anywhere, every Helm
+> `resources:` block empty, no `PodDisruptionBudget`, no ConfigMap-
+> change-triggers-rollout annotation, no auth on the public API, no TLS,
+> no `HorizontalPodAutoscaler`.] "Make it production ready. Fix all the
+> above mentioned gaps. Update README about note on artifactory/registry."
+
+### What the prompt alone produced
+
+- **Persistence, stdlib-only, no new dependency:**
+  `internal/store/wal.go`'s `WAL` (fsync'd append-only file) and
+  `PersistentStore` (wraps `MemoryStore`, appending to the WAL *before*
+  applying each `Put` to the in-memory index - write-ahead, not write-
+  behind, so a crash between the two can only ever lose the in-memory
+  side, which `ReplayWAL` re-derives on the next start by replaying every
+  entry through the same `MemoryStore.Put` a live write would, keeping
+  dedup/retention identical whether an entry arrived live or via replay).
+  `cmd/api` gained `--wal-path` (empty = original in-memory-only
+  behavior, unchanged) and a `nopCloser`/`io.Closer` return from
+  `buildServer` so the WAL file is flushed on shutdown.
+- **A real liveness signal, not just "remove the broken one":**
+  `internal/healthz.Server.Beat()` (called at every genuine unit of
+  forward progress - a published row, a `consumePartition` fetch
+  attempt, a `dialBrokerWithRetry` attempt) and `StartSelfBeat` (a ticker
+  floor, joined cleanly by `Close` like the HTTP server's own goroutine)
+  back a new `/livez` route, reporting unhealthy only after
+  `DefaultLivenessWindow` (30s) with no beat at all. `cmd/api` gets its
+  own `/livez` in `internal/apiserver` that actually calls `ListGPUs`
+  with a bounded timeout, since its `/healthz` never touches the store
+  and so can't see a wedged lock. `livenessProbe` is back in every Helm
+  template, pointed at `/livez`, never `/healthz`.
+- **Structured logging:** every `log.Printf`/`log.Fatalf` across
+  `cmd/streamer`, `cmd/collector`, `cmd/api`, and `internal/apiserver`
+  replaced with `log/slog` + a JSON handler (stdlib, `log/slog` has been
+  in Go since 1.21 - no new dependency), with structured fields
+  (`collector_id`, `partition`, `streamer_id`, `method`/`path`/`status`/
+  `duration` for the request-logging middleware, `err`, ...) in place of
+  interpolated strings.
+- **`internal/mq`'s `Stats()` finally surfaced:** `internal/healthz`
+  gained a `Handle(pattern, handler)` method (registers on the same
+  listener/mux `/healthz` and `/livez` already use - no new port/flag),
+  and the broker registers `GET /stats` returning its topic's per-
+  partition counters as JSON.
+- **The whole Helm chart hardened:** `resources:` requests/limits for
+  every component (previously `{}` everywhere); one `PodDisruptionBudget`
+  per component (`maxUnavailable: 1`, selecting across however many
+  shard Deployments share that component label); `checksum/config`
+  annotations on broker/collector/streamer (not `cmd/api`, which takes no
+  ConfigMap values - verified by grepping for `envFrom`/`configMapRef`
+  in its template before assuming it needed one); a `PersistentVolumeClaim`
+  + `fsGroup: 65532` (the distroless nonroot image's uid/gid) for the
+  api pod's WAL; a `gpu-telemetry.image` helper template adding
+  `global.imageRegistry` (empty = today's bare `repository:tag`, matching
+  local minikube/kind) without touching any of the four templates'
+  existing `.Values.*.image.repository`/`tag` fields; an optional
+  `api.auth.enabled`/`apiKey` Secret (reusing an existing key across
+  `helm upgrade` via `lookup`, not rotating it on every one, falling back
+  to `randAlphaNum` only when nothing exists yet or `helm template`
+  renders offline).
+- **Optional API-key auth**
+  (`internal/apiserver/auth.go`'s `requireAPIKey`, constant-time compared
+  via `crypto/subtle`) on the four public query routes only - not the
+  internal ingest endpoint, which is a cluster-internal trust boundary
+  better suited to a `NetworkPolicy` than to distributing the same secret
+  to every collector too (a `NetworkPolicy` object itself is not added
+  here - flagged as a recommendation, not implemented, since this repo
+  has none to extend).
+- **TLS and HPA: explicitly not implemented, with the reasoning written
+  down rather than silently skipped.** TLS is recommended at the
+  Ingress/service-mesh layer (standard practice, and meaningfully less
+  for this repo to own than certificate issuance/rotation would be). An
+  HPA is architecturally incompatible with how `cmd/streamer`/
+  `cmd/collector` scale today (N independent single-replica Deployments,
+  not one Deployment an HPA could resize) - adding one that doesn't
+  actually work would be worse than not having one; making it
+  HPA-compatible would need a real architectural change (a StatefulSet
+  with ordinal-derived shard indices) out of scope for this pass.
+- README overhaul: "Production hardening pass" and "Pushing images to a
+  registry / Artifactory" are new sections; "Health checks", "Collector &
+  Store", "Known limitations", and the test-count/coverage table were
+  all updated in place rather than left to drift (the coverage table in
+  particular had already drifted once this session - see Entry 9 - so it
+  was re-measured precisely via `go test -json` rather than estimated
+  again).
+
+### Where it fell short / required manual intervention
+
+- **`consumer.Next`'s internal long-poll loop made the first liveness
+  design wrong, caught only by reasoning through it, not by a test
+  failing:** the first cut called `health.Beat()` once per
+  `consumePartition` outer-loop iteration (i.e., once per *returned*
+  message). `RemoteConsumer.Next` itself loops internally on an empty
+  partition (re-issuing a fresh 5-second server-side long-poll on every
+  `Empty` reply) without ever returning to its caller, so a genuinely
+  idle partition would have gone >30s between beats and `/livez` would
+  have reported "stalled" on a perfectly healthy, just-quiet collector -
+  worse than no liveness check at all, since it would cause Kubernetes to
+  kill healthy pods. Fixed by adding `StartSelfBeat` as a floor under the
+  explicit per-attempt beats for every component (streamer included, in
+  case `--interval` is configured large), not just the two "reactive"
+  servers (broker, api) the first draft assumed needed it.
+- **A real permission gap in the PVC wiring, caught only by a live
+  Kubernetes deployment, not by `helm lint`/`helm template`:** the
+  distroless `nonroot` runtime image runs as uid/gid 65532; a freshly
+  provisioned PVC is otherwise mounted root-owned, so the api pod would
+  have gotten a permission-denied writing its first WAL entry - something
+  no static chart validation catches, since the volume doesn't exist
+  until a real `PersistentVolumeClaim` is actually bound and mounted.
+  Fixed with a pod-level `securityContext.fsGroup: 65532`, confirmed live
+  (not assumed): the PVC bound, the api pod went `Running` with `0`
+  restarts, and its first log lines were ordinary `202` ingest responses,
+  not a crash loop.
+- **The HPA ask required saying "no, and here's why" rather than adding
+  an object:** a literal reading of "fix all the gaps" would have been to
+  add an `HorizontalPodAutoscaler` regardless; doing so would have
+  produced a YAML object that renders, lints clean, and does nothing
+  (there is no single Deployment per component for it to resize), which
+  is a worse outcome than documenting the architectural mismatch and not
+  adding one - the same judgment call `/livez` vs. an unconditionally-
+  "fixed" `livenessProbe` required a few entries ago.
+- **Verification, run for real, not assumed:**
+  - `go build ./...`, `go vet ./...`, `gofmt -l .` all clean throughout.
+  - `make test`: 133 tests, `-race` clean, 72.5% total coverage (the
+    small dip from Entry 9's 73.5% is `cmd/collector`'s new `Beat()`/
+    `Handle` call sites and `cmd/api`'s new WAL/auth branches, both only
+    exercised live - consistent with this project's stated policy on
+    `main()`'s wiring).
+  - `make openapi`: regenerated; the only diff is the new `/livez` route
+    (confirmed by reading the actual diff, not just its line count,
+    after the line count alone looked larger than expected and turned
+    out to just be the day's cumulative, not-yet-committed changes).
+  - `helm lint --strict` and `helm template` (both the default values and
+    explicit `--set` overrides for `global.imageRegistry`,
+    `api.persistence.enabled=false`, and `api.auth.enabled=true` with and
+    without an explicit `apiKey`) all render exactly as intended -
+    checked by grepping the actual rendered YAML for each feature's
+    on/off state, not just a clean lint exit code.
+  - Live, not just `go test`: ran the real `cmd/api` binary with
+    `--wal-path`/`--api-key` together, confirmed `401` with no/wrong key,
+    `200` with the right one, the internal ingest endpoint staying
+    unauthenticated, and JSON-structured log lines; killed and restarted
+    it against the same WAL path and confirmed the ingested entry
+    survived; ran broker/collector/streamer together and curled `/stats`,
+    `/healthz`, and `/livez` on all three.
+  - **Live on a real Kubernetes cluster** (minikube, rebuilt images):
+    fresh `helm install` with every new default (persistence, resource
+    limits, PDBs) - 8 pods, 1 PVC bound, 4 PDBs, **0 restarts**; deleted
+    the api pod and confirmed the replacement's first log line was
+    `"replayed wal" entries=99`, matching the pre-deletion GPU count
+    exactly, and that the API kept serving (and growing) from there;
+    scaled to 10/10 (22 pods, 0 restarts) and deleted the broker pod,
+    confirming **zero liveness-probe failures** in `kubectl get events`
+    throughout the reconnect (only the expected, transient readiness
+    ones) - the concrete proof the `/healthz`/`/livez` split actually
+    does what its design intends, not just that it compiles; scaled down
+    to 2/2 and ran `helm uninstall` cleanly.
+
+---
+
 ## Template for future entries
 
 ```

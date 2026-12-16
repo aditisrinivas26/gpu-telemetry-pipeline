@@ -21,13 +21,19 @@ spec:
       app.kubernetes.io/component: broker
   template:
     metadata:
+      annotations:
+        # Forces a rollout whenever the ConfigMap's contents change - envFrom
+        # doesn't reload on its own, so without this a `helm upgrade` that
+        # only changes e.g. pipeline.interval would silently not take
+        # effect until something else (a pod restart) happened to apply it.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: broker
     spec:
       containers:
         - name: broker
-          image: "{{ .Values.collector.image.repository }}:{{ .Values.collector.image.tag }}"
+          image: "{{ include "gpu-telemetry.image" (dict "image" .Values.collector.image "global" .Values.global) }}"
           imagePullPolicy: {{ .Values.collector.image.pullPolicy }}
           envFrom:
             - configMapRef:
@@ -44,23 +50,30 @@ spec:
               containerPort: {{ .Values.broker.listenPort }}
             - name: health
               containerPort: {{ .Values.broker.healthPort }}
-          # Only a readinessProbe: internal/healthz's one ready/not-ready
-          # flag is the same signal whether the process is still starting
-          # up or (for collector/streamer, which share this binary) has
-          # lost and is gracefully reconnecting to a dependency - neither
-          # means the process itself is broken and needs killing, which is
-          # what a livenessProbe is for. A livenessProbe on the same
-          # endpoint would make Kubernetes restart a perfectly healthy pod
-          # that's correctly retrying, the moment a transient outage
-          # outlasts the probe's failure threshold - the opposite of the
-          # graceful-reconnect behavior cmd/collector and cmd/streamer
-          # implement (see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
-          # Entry 7). Add a livenessProbe here only once there's a signal
-          # that's genuinely distinct from readiness (e.g. a stuck/
-          # deadlocked event loop), not before.
+          # readinessProbe (/healthz) and livenessProbe (/livez) are
+          # deliberately two different endpoints, not the same one twice:
+          # internal/healthz's ready/not-ready flag is the same signal
+          # whether the process is still starting up or (for collector/
+          # streamer, which share this binary) has lost and is gracefully
+          # reconnecting to a dependency - neither means the process is
+          # broken and needs killing, which is what livenessProbe is for.
+          # Pointing livenessProbe at /healthz too would make Kubernetes
+          # restart a perfectly healthy pod that's correctly retrying, the
+          # moment a transient outage outlasts the probe's failure
+          # threshold - the opposite of the graceful-reconnect behavior
+          # cmd/collector and cmd/streamer implement (see
+          # docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md Entries 7-10).
+          # /livez instead reports on Beat()/StartSelfBeat activity - true
+          # forward progress, including "still retrying" - so it only
+          # trips on an actual hang (see internal/healthz's doc comments).
           readinessProbe:
             httpGet:
               path: /healthz
               port: health
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: health
+            initialDelaySeconds: 5
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}

@@ -27,6 +27,8 @@ spec:
       app.kubernetes.io/shard: "{{ $i }}"
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
       labels:
         {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: collector
@@ -34,7 +36,7 @@ spec:
     spec:
       containers:
         - name: collector
-          image: "{{ $.Values.collector.image.repository }}:{{ $.Values.collector.image.tag }}"
+          image: "{{ include "gpu-telemetry.image" (dict "image" $.Values.collector.image "global" $.Values.global) }}"
           imagePullPolicy: {{ $.Values.collector.image.pullPolicy }}
           envFrom:
             - configMapRef:
@@ -53,19 +55,26 @@ spec:
           ports:
             - name: health
               containerPort: {{ $.Values.collector.healthPort }}
-          # Only a readinessProbe, deliberately: cmd/collector's /healthz
-          # readiness flag now legitimately flips false whenever it loses
-          # and is gracefully reconnecting to the broker (not just at
+          # readinessProbe (/healthz) and livenessProbe (/livez) are
+          # deliberately two different endpoints: cmd/collector's /healthz
+          # readiness flag legitimately flips false whenever it loses and
+          # is gracefully reconnecting to the broker (not just at
           # startup) - see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
-          # Entry 7. A livenessProbe on that same endpoint would make
+          # Entries 7-10. A livenessProbe on that same endpoint would make
           # Kubernetes kill a perfectly healthy, correctly-retrying pod
           # the moment a broker outage outlasts the probe's failure
-          # threshold, which is the opposite of the graceful-reconnect
-          # behavior that fix implements.
+          # threshold. /livez instead reports on Beat()/StartSelfBeat
+          # activity - true forward progress, including "still retrying" -
+          # so it only trips on an actual hang.
           readinessProbe:
             httpGet:
               path: /healthz
               port: health
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: health
+            initialDelaySeconds: 5
           resources:
             {{- toYaml $.Values.collector.resources | nindent 12 }}
 {{- end }}

@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,11 @@ import (
 )
 
 func TestBuildServerConfiguresProductionTimeouts(t *testing.T) {
-	srv := buildServer(":0", store.DefaultMaxSamplesPerGPU)
+	srv, closer, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
 
 	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
 		t.Fatalf("server must bound every phase of a connection's lifetime, got %+v", srv)
@@ -25,7 +30,11 @@ func TestBuildServerConfiguresProductionTimeouts(t *testing.T) {
 }
 
 func TestBuildServerHandlerServesRequests(t *testing.T) {
-	srv := buildServer(":0", store.DefaultMaxSamplesPerGPU)
+	srv, closer, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -45,8 +54,16 @@ func TestBuildServerHandlerServesRequests(t *testing.T) {
 func TestBuildServerStoreIsIsolatedPerCall(t *testing.T) {
 	// Each call to buildServer must get its own store - two API processes
 	// (or two tests) must never share state implicitly.
-	a := buildServer(":0", store.DefaultMaxSamplesPerGPU)
-	b := buildServer(":0", store.DefaultMaxSamplesPerGPU)
+	a, closerA, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closerA.Close()
+	b, closerB, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closerB.Close()
 
 	body := `{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","metric_name":"m","uuid":"gpu-x","gpu_id":"0","hostname":"h","value":1}`
 	ingest := httptest.NewRequest(http.MethodPost, "/internal/v1/telemetry", strings.NewReader(body))
@@ -61,5 +78,47 @@ func TestBuildServerStoreIsIsolatedPerCall(t *testing.T) {
 	b.Handler.ServeHTTP(rec, req)
 	if strings.TrimSpace(rec.Body.String()) != "[]" {
 		t.Fatalf("server b must not see data ingested into server a, got body %q", rec.Body.String())
+	}
+}
+
+// TestBuildServerWithWALPathSurvivesRestart is the regression test for
+// --wal-path: data ingested through one buildServer call must still be
+// there after building a *new* server (simulating a restart) against the
+// same WAL file, addressing the "single in-memory instance" known
+// limitation - without --wal-path (every other test in this file), that's
+// correctly not true.
+func TestBuildServerWithWALPathSurvivesRestart(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "telemetry.wal")
+
+	first, closer, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, walPath, "")
+	if err != nil {
+		t.Fatalf("buildServer (first): %v", err)
+	}
+
+	body := `{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","metric_name":"m","uuid":"gpu-x","gpu_id":"0","hostname":"h","value":1}`
+	ingest := httptest.NewRequest(http.MethodPost, "/internal/v1/telemetry", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	first.Handler.ServeHTTP(rec, ingest)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ingest: want 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := closer.Close(); err != nil { // simulates the process exiting
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	second, closer2, err := buildServer(":0", store.DefaultMaxSamplesPerGPU, walPath, "")
+	if err != nil {
+		t.Fatalf("buildServer (second, after \"restart\"): %v", err)
+	}
+	defer closer2.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/gpus", nil)
+	rec = httptest.NewRecorder()
+	second.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if strings.TrimSpace(rec.Body.String()) == "[]" {
+		t.Fatal("want the entry ingested before the simulated restart to still be there after it")
 	}
 }

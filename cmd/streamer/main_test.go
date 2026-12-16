@@ -65,7 +65,7 @@ func TestDialBrokerWithRetrySucceedsOnceBrokerComesUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	client, err := dialBrokerWithRetry(ctx, addr, "test")
+	client, err := dialBrokerWithRetry(ctx, addr, "test", nil)
 	if err != nil {
 		t.Fatalf("want eventual success once the broker starts listening, got %v", err)
 	}
@@ -93,7 +93,7 @@ func TestDialBrokerWithRetryStopsOnContextCancellation(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	client, err := dialBrokerWithRetry(ctx, addr, "test")
+	client, err := dialBrokerWithRetry(ctx, addr, "test", nil)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
@@ -12,6 +14,12 @@ import (
 	"gputelemetry/internal/store"
 	"gputelemetry/internal/telemetry"
 )
+
+// discardLogger is a *slog.Logger that writes nowhere, for tests that
+// don't care about log output and just need a non-nil *slog.Logger.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 type fakeWriter struct {
 	mu      sync.Mutex
@@ -99,7 +107,7 @@ func TestDialBrokerWithRetrySucceedsOnceBrokerComesUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	client, err := dialBrokerWithRetry(ctx, addr, "test")
+	client, err := dialBrokerWithRetry(ctx, addr, "test", nil)
 	if err != nil {
 		t.Fatalf("want eventual success once the broker starts listening, got %v", err)
 	}
@@ -127,7 +135,7 @@ func TestDialBrokerWithRetryStopsOnContextCancellation(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	client, err := dialBrokerWithRetry(ctx, addr, "test")
+	client, err := dialBrokerWithRetry(ctx, addr, "test", nil)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -216,7 +224,7 @@ func TestConsumePartitionDropsMalformedWithoutRedelivery(t *testing.T) {
 
 	drainCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	consumePartition(drainCtx, consumer, writer, "test-collector", &mu, &processed, &malformedCount, &writeErrors)
+	consumePartition(drainCtx, consumer, writer, discardLogger(), nil, &mu, &processed, &malformedCount, &writeErrors)
 
 	if malformedCount != 1 {
 		t.Fatalf("want 1 malformed row counted, got %d", malformedCount)
@@ -272,7 +280,7 @@ func TestConsumePartitionReturnsOnConnectionLoss(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- consumePartition(context.Background(), consumer, writer, "test-collector", &mu, &processed, &malformedCount, &writeErrors)
+		done <- consumePartition(context.Background(), consumer, writer, discardLogger(), nil, &mu, &processed, &malformedCount, &writeErrors)
 	}()
 
 	select {

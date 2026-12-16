@@ -9,7 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -40,7 +40,7 @@ func validateShardCount(shardCount int) error {
 // the broker is already listening (the first attempt still succeeds
 // immediately) and avoids the crash-loop entirely otherwise; ctx
 // cancellation (SIGINT/SIGTERM) still interrupts the wait right away.
-func dialBrokerWithRetry(ctx context.Context, addr, label string) (*mq.Client, error) {
+func dialBrokerWithRetry(ctx context.Context, addr, label string, health *healthz.Server) (*mq.Client, error) {
 	const (
 		initialBackoff = 200 * time.Millisecond
 		maxBackoff     = 5 * time.Second
@@ -53,7 +53,13 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string) (*mq.Client, e
 			return client, nil
 		}
 		attempt++
-		log.Printf("%s: connect to broker %s (attempt %d): %v; retrying in %s", label, addr, attempt, err, backoff)
+		// Retrying is forward progress, not a hang: a waiting-out-an-outage
+		// process must keep /livez healthy even while /healthz correctly
+		// reports not-ready, or a liveness probe watching the wrong signal
+		// would kill it mid-retry (see internal/healthz's DefaultLivenessWindow
+		// doc comment).
+		health.Beat()
+		slog.Warn("connect to broker failed, retrying", "component", label, "broker_addr", addr, "attempt", attempt, "retry_in", backoff, "err", err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -75,46 +81,61 @@ func main() {
 		shardIndex = flag.Int("shard-index", 0, "this streamer instance's shard index [0, shard-count)")
 		shardCount = flag.Int("shard-count", 1, "total number of streamer instances sharing the CSV (max 10)")
 		streamerID = flag.String("streamer-id", "", "identifier for this streamer instance (defaults to hostname)")
-		healthAddr = flag.String("health-addr", "", "if set, serve GET /healthz on this address (200 once connected and streaming, 503 until then)")
+		healthAddr = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
 		loop       = flag.Bool("loop", true, "wrap back to the start of the CSV once the end is reached, simulating an unending stream; false makes one pass over the shard's rows and exits")
 	)
 	flag.Parse()
 
+	// A JSON handler, not the default text one: structured fields
+	// (streamer_id, gpu_id, err, ...) are what make logs queryable at real
+	// scale (by the exact field that matters) rather than grepped by
+	// substring, which is all a plain log.Printf message supports.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+
 	health, err := healthz.Start(*healthAddr)
 	if err != nil {
-		log.Fatalf("streamer: start health server on %s: %v", *healthAddr, err)
+		slog.Error("start health server failed", "health_addr", *healthAddr, "err", err)
+		os.Exit(1)
 	}
 	defer health.Close()
+	// A floor under the explicit per-row Beat() below: at a large
+	// --interval this is the only thing keeping /livez from reading
+	// "stalled" between genuinely healthy rows. See StartSelfBeat's doc
+	// comment for why the two are complementary, not redundant.
+	health.StartSelfBeat(healthz.DefaultLivenessWindow / 3)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	if err := validateShardCount(*shardCount); err != nil {
-		log.Fatalf("streamer: %v", err)
+		slog.Error("invalid --shard-count", "err", err)
+		os.Exit(1)
 	}
 	if *streamerID == "" {
 		host, _ := os.Hostname()
 		*streamerID = host
 	}
+	log := slog.With("component", "streamer", "streamer_id", *streamerID)
 
 	result, err := telemetry.LoadCSV(*csvPath)
 	if err != nil {
-		log.Fatalf("streamer: load csv: %v", err)
+		log.Error("load csv failed", "csv_path", *csvPath, "err", err)
+		os.Exit(1)
 	}
 	if result.Skipped > 0 {
-		log.Printf("streamer: skipped %d malformed row(s) while loading %s", result.Skipped, *csvPath)
+		log.Warn("skipped malformed row(s) while loading csv", "skipped", result.Skipped, "csv_path", *csvPath)
 	}
 
 	rows := telemetry.Shard(result.Rows, *shardIndex, *shardCount)
 	if len(rows) == 0 {
-		log.Fatalf("streamer: shard %d/%d owns zero rows", *shardIndex, *shardCount)
+		log.Error("shard owns zero rows", "shard_index", *shardIndex, "shard_count", *shardCount)
+		os.Exit(1)
 	}
-	log.Printf("streamer[%s]: streaming %d/%d rows (shard %d/%d) to topic %q via %s every %s",
-		*streamerID, len(rows), len(result.Rows), *shardIndex, *shardCount, *topic, *brokerAddr, *interval)
+	log.Info("streaming", "rows", len(rows), "total_rows", len(result.Rows), "shard_index", *shardIndex, "shard_count", *shardCount, "topic", *topic, "broker_addr", *brokerAddr, "interval", *interval)
 
-	client, err := dialBrokerWithRetry(ctx, *brokerAddr, "streamer")
+	client, err := dialBrokerWithRetry(ctx, *brokerAddr, "streamer", health)
 	if err != nil {
-		log.Printf("streamer[%s]: gave up waiting for broker %s: %v", *streamerID, *brokerAddr, err)
+		log.Warn("gave up waiting for broker", "broker_addr", *brokerAddr, "err", err)
 		return
 	}
 	health.SetReady(true)
@@ -134,9 +155,10 @@ func main() {
 	for {
 		connLost := false
 		err = telemetry.Loop(ctx, rows, *interval, *loop, func(ctx context.Context, row telemetry.Row) error {
+			health.Beat() // every row handled, success or not, is forward progress
 			data, encErr := row.Encode()
 			if encErr != nil {
-				log.Printf("streamer[%s]: encode row (gpu %s): %v", *streamerID, row.GPUID, encErr)
+				log.Warn("encode row failed", "gpu_id", row.GPUID, "err", encErr)
 				return nil
 			}
 
@@ -145,7 +167,7 @@ func main() {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				log.Printf("streamer[%s]: publish: %v", *streamerID, pubErr)
+				log.Warn("publish failed", "err", pubErr)
 				if mq.IsConnectionLost(pubErr) {
 					connLost = true
 					return pubErr
@@ -154,7 +176,7 @@ func main() {
 			}
 			published++
 			if published%500 == 0 {
-				log.Printf("streamer[%s]: published %d messages", *streamerID, published)
+				log.Info("published messages", "published", published)
 			}
 			return nil
 		})
@@ -162,10 +184,10 @@ func main() {
 		if !connLost {
 			break
 		}
-		log.Printf("streamer[%s]: broker connection lost; reconnecting", *streamerID)
+		log.Warn("broker connection lost; reconnecting")
 		_ = client.Close()
 		health.SetReady(false)
-		client, err = dialBrokerWithRetry(ctx, *brokerAddr, "streamer")
+		client, err = dialBrokerWithRetry(ctx, *brokerAddr, "streamer", health)
 		if err != nil {
 			// ctx cancelled while waiting to reconnect: dialBrokerWithRetry
 			// returns a nil client on failure, so there is nothing to Close.
@@ -178,7 +200,8 @@ func main() {
 	}
 
 	if err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("streamer[%s]: stream loop: %v", *streamerID, err)
+		log.Error("stream loop failed", "err", err)
+		os.Exit(1)
 	}
-	log.Printf("streamer[%s]: shutting down after publishing %d messages", *streamerID, published)
+	log.Info("shutting down", "published", published)
 }

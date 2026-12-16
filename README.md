@@ -151,6 +151,27 @@ core logic (parsing, the sorted-slice store, the inclusive-range query)
 fully unit-testable with no network involved, while still letting up to 10
 independently-scaled collector pods feed one consistent view.
 
+**Durable writes (`internal/store/wal.go`), opt-in via `--wal-path`.**
+`MemoryStore` being a single in-process instance was a documented known
+limitation: restart `cmd/api` and every sample it held was gone.
+`store.PersistentStore` wraps `MemoryStore` with a small, stdlib-only
+write-ahead log - no embedded database, no new dependency, since
+`go.mod` has stayed dependency-free since this project's first pass, and
+"survive an ordinary restart" doesn't need a full persistent query
+engine, just a durable record `MemoryStore`'s own (already correct,
+already tested) logic can replay on startup. `Put` appends the entry to
+the WAL file (fsync'd before returning) *before* applying it to the
+in-memory index - write-ahead, not write-behind - so a crash between the
+two can only ever lose the in-memory update, which the next start's
+replay re-derives from the WAL anyway; `ReplayWAL` re-runs every entry
+through the exact same `MemoryStore.Put` a live write would, so dedup/
+retention/eviction behave identically whether an entry arrived live or
+via replay. `--wal-path` is empty by default (in-memory only, exactly
+the original behavior); the Helm chart turns it on by default via a
+mounted PVC (`api.persistence.enabled`, default `true`) - see
+"Known limitations" for what this does *not* solve (unbounded WAL
+growth over a very long run; no multi-replica write path).
+
 ### API Gateway (`internal/apiserver`, `cmd/api`)
 
 Plain `net/http` with Go 1.22+'s pattern-based `ServeMux`:
@@ -226,16 +247,28 @@ below), and - for all three - the instant a shutdown signal is received -
 so Kubernetes stops considering a pod ready without waiting for it to
 fully exit or reconnect.
 
-The Helm chart gives every component only a `readinessProbe` against this
-endpoint, deliberately with no `livenessProbe`: since the same one
-ready/not-ready flag now legitimately goes `503` during a normal,
-self-recovering broker reconnect - not just at startup or shutdown - a
-`livenessProbe` on it would make Kubernetes kill a perfectly healthy,
-correctly-retrying pod the moment an outage outlasted the probe's failure
-threshold, undoing the whole point of reconnecting gracefully. `cmd/api`'s
-`/healthz` has no such ready/not-ready state (it's an unconditional `200`
-once the process can answer HTTP at all), so a `livenessProbe` there is
-harmless; it's the only component that still has one.
+`/healthz`'s ready/not-ready flag legitimately goes `503` during a
+normal, self-recovering broker reconnect - not just at startup or
+shutdown - so the Helm chart never points a `livenessProbe` at it: doing
+so would make Kubernetes kill a perfectly healthy, correctly-retrying pod
+the moment an outage outlasted the probe's failure threshold, undoing the
+whole point of reconnecting gracefully (this was Entry 8's fix - remove
+`livenessProbe` entirely, since no distinct-from-readiness signal existed
+yet). A later pass (Entry 10) added that signal properly instead of
+leaving liveness unmonitored: `internal/healthz.Server.Beat()` (called at
+every real unit of forward progress - a published row, a fetch attempt, a
+broker-dial retry attempt) and `StartSelfBeat` (a ticker floor under
+components like the broker whose own loop can go a long time with no
+return, e.g. a long-polling, genuinely-idle partition fetch) back a
+separate `/livez` endpoint, reporting unhealthy only once
+`DefaultLivenessWindow` (30s) passes with no beat at all - which only
+happens on an actual hang, not a graceful retry. `cmd/api` gets its own
+`/livez` (in `internal/apiserver`, not `internal/healthz`) that calls
+`ListGPUs` with a bounded timeout, specifically because its `/healthz` is
+an unconditional `200` that never touches the store and so can't observe
+a wedged lock. Every component's `livenessProbe` points at `/livez`, its
+`readinessProbe` at `/healthz` - deliberately different endpoints
+everywhere, not the same one twice.
 
 ### Trade-offs: scale, performance, backpressure & availability
 
@@ -293,10 +326,24 @@ harmless; it's the only component that still has one.
 
 ### Known limitations (explicitly out of scope for this exercise)
 
-- The API gateway's store is a single in-memory instance, so `cmd/api`
-  itself is not horizontally scaled here (`api.replicaCount` defaults to
-  1). Swapping `store.MemoryStore` for a shared backend behind the same
-  `store.Store` interface is the natural next step.
+- `cmd/api` itself is still not horizontally scaled (`api.replicaCount`
+  stays at 1) - durability across a *restart* is now solved by
+  `--wal-path`/`store.PersistentStore` (see "Collector & Store" above),
+  but that's a single append-only file with no concurrent-writer
+  protocol, so it doesn't make a *second concurrent replica* safe; two
+  `cmd/api` processes writing the same WAL file would corrupt it. Scaling
+  `cmd/api` out would need a real shared backend (behind the same
+  `store.Store` interface, which was kept behind an interface for exactly
+  this reason) or a WAL-per-replica-plus-merge scheme, neither of which
+  this pass implements.
+- The WAL file only grows: it's one line per `Put` (including retried/
+  duplicate writes `MemoryStore` itself dedupes in memory), with no
+  compaction against what's actually still retained once
+  `--max-samples-per-gpu` evicts old entries from memory. Fine for this
+  exercise's data volumes and runtimes; a long-running production
+  deployment would want periodic compaction (rewrite the file from a
+  live snapshot) - not implemented, since it's meaningfully more work
+  than "survive an ordinary restart", which is what was asked for.
 - The broker is a single point of failure/single replica by design (an
   at-least-once, in-memory queue needs one place that owns "what hasn't
   been acked yet"); partition assignment is static (set by replica count),
@@ -335,6 +382,113 @@ harmless; it's the only component that still has one.
   `gpu_id` returns `409 Conflict` rather than guessing which host was
   meant. Callers that care about a specific host should query by `uuid`.
 
+### Production hardening pass
+
+A later pass (PROMPTS_LOG.md Entries 10+) closed several gaps a
+production deployment - as opposed to this exercise's original scope -
+would need. What changed, and what's a documented recommendation instead
+of a code change:
+
+- **Liveness, done properly.** Every component's `livenessProbe` used to
+  be removed entirely (Entry 8) because the only signal available
+  (`/healthz`'s readiness flag) legitimately goes "not ready" during a
+  normal reconnect, and a liveness probe watching that would kill a
+  healthy, correctly-retrying pod. Now there's a real, separate signal:
+  `internal/healthz.Server.Beat()`/`StartSelfBeat` track actual forward
+  progress (a published row, a fetch attempt, a retry - not just
+  "ready"), exposed as `/livez`, and `cmd/api` gets its own `/livez` that
+  calls into the store (unlike `/healthz`, which never touches it and so
+  can't see a wedged lock). `livenessProbe` is back in the chart,
+  pointed at `/livez`, not `/healthz`.
+- **Structured logging.** Every `log.Printf`/`log.Fatalf` call across
+  `cmd/*` and `internal/apiserver` is now `log/slog` with a JSON handler
+  (stdlib, no new dependency) - queryable by field (`collector_id`,
+  `partition`, `err`, ...) rather than grepped by substring.
+- **Observability.** `internal/mq`'s per-partition `Stats()` (buffered/
+  capacity/delivered/acked/nacked/dropped) existed but was never exposed
+  anywhere; the broker now serves it as JSON on `GET /stats` (on the same
+  `--health-addr` listener, no new port).
+- **Durability.** See "Collector & Store" above - `--wal-path`, on by
+  default in the chart via a PVC.
+- **Resource requests/limits** are set for every component (previously
+  `resources: {}` everywhere - no scheduling guarantee, no OOM ceiling).
+- **PodDisruptionBudget**, one per component (`maxUnavailable: 1`, not
+  `minAvailable` - every component here is single-replica per shard, and
+  a `minAvailable: 1` PDB on a 1-replica workload can never be
+  voluntarily disrupted at all, which blocks legitimate node drains
+  forever waiting on a budget that can never be satisfied).
+- **`checksum/config` annotations** on broker/collector/streamer (not
+  `cmd/api`, which takes no ConfigMap values) so a `helm upgrade` that
+  only changes a ConfigMap value (e.g. `pipeline.interval`) actually
+  rolls the pods that read it, instead of silently not taking effect
+  until something else happened to restart them.
+- **Optional API-key auth** (`api.auth.enabled`, off by default so the
+  documented zero-config curl workflow keeps working) on the public query
+  endpoints via `X-API-Key`, constant-time-compared
+  (`internal/apiserver/auth.go`). Deliberately *not* extended to the
+  internal ingest endpoint - that's a cluster-internal trust boundary,
+  better enforced with a `NetworkPolicy` restricting who can reach it
+  than by distributing the same key to every collector too (not
+  implemented here; this repo has no `NetworkPolicy` object yet).
+- **TLS: recommended at the ingress/mesh layer, not implemented in-app.**
+  Terminating TLS inside `cmd/api` would mean this repo owning
+  certificate issuance, rotation and Secret-mounting - solved better and
+  more conventionally by an Ingress controller (`cert-manager` +
+  ingress-nginx, say) or a service mesh sidecar in front of the plain-HTTP
+  `ClusterIP` Service already here, which is what a real cluster would
+  put in front of any internal HTTP service, not just this one.
+- **HPA: deliberately not added, because it doesn't fit this
+  architecture.** A `HorizontalPodAutoscaler` scales the `replicas` field
+  of *one* Deployment/StatefulSet; `cmd/streamer`/`cmd/collector` are N
+  independent single-replica Deployments (one per shard, with
+  `--shard-index` baked in at template time - see "Trade-offs" above), so
+  there's no single object an HPA could resize - it would need to create
+  or delete whole Deployments, which isn't what an HPA does. Making these
+  genuinely HPA-compatible would mean a real architectural change (e.g. a
+  StatefulSet with ordinal-derived shard indices, replacing the
+  `helm upgrade --set replicaCount=N` scaling model this chart uses
+  today) - out of scope here; adding an HPA object that doesn't actually
+  work would be worse than not having one.
+
+### Pushing images to a registry / Artifactory
+
+Every verification in this repo (`PROMPTS_LOG.md`, `docs/K8S_E2E_REPORT*
+.md`) deployed locally: `make docker-build` followed by
+`eval $(minikube docker-env)` (or `kind load docker-image`), so the three
+images are built directly into the cluster's own container runtime and
+`values.yaml`'s bare `repository:tag` (no registry host) resolves them
+with no push step at all. That's deliberate for this exercise and not a
+gap to fix - nothing in the brief asks for a registry, and local
+build-and-load is the simplest path to "see it actually running."
+
+For a real remote cluster (not local minikube/kind), the images do need
+to go somewhere that cluster can reach - a container registry, which can
+be a public one (GitHub Container Registry, Docker Hub) or a private one
+(an internal Artifactory/Harbor/Nexus instance):
+
+```sh
+make docker-build
+docker tag gpu-telemetry-streamer:latest  <registry>/<path>/gpu-telemetry-streamer:latest
+docker tag gpu-telemetry-collector:latest <registry>/<path>/gpu-telemetry-collector:latest
+docker tag gpu-telemetry-api:latest       <registry>/<path>/gpu-telemetry-api:latest
+docker push <registry>/<path>/gpu-telemetry-streamer:latest
+docker push <registry>/<path>/gpu-telemetry-collector:latest
+docker push <registry>/<path>/gpu-telemetry-api:latest
+
+helm install gpu-telemetry deployments/helm/gpu-telemetry \
+  --set global.imageRegistry=<registry>/<path>
+```
+
+`global.imageRegistry` (added alongside this pass) is read by every
+component's image reference (`templates/_helpers.tpl`'s
+`gpu-telemetry.image`), so this is the one value to set rather than
+overriding `streamer.image.repository`/`collector.image.repository`/
+`api.image.repository` separately. If your registry needs
+authentication to pull from, add an `imagePullSecrets` entry to each
+Deployment template (not included here, since it needs a real
+credential this repo has no way to supply) referencing a
+`kubectl create secret docker-registry` Secret.
+
 ## Repository layout
 
 ```
@@ -363,20 +517,20 @@ make openapi          # (re)generate api/swagger.json and api/swagger.yaml via s
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (120
+`make test` runs every package's unit tests with the race detector (133
 tests, zero race warnings as of this pass). Current per-package coverage:
 
 | Package | Coverage |
 |---|---|
-| `internal/store` | 96.8% |
-| `internal/healthz` | 96.4% |
+| `internal/store` | 93.3% |
+| `internal/healthz` | 94.7% |
 | `internal/telemetry` | 90.0% |
-| `internal/apiserver` | 88.5% |
+| `internal/apiserver` | 86.9% |
 | `internal/mq` | 85.5% |
-| `cmd/collector` | 33.3% |
-| `cmd/streamer` | 20.3% |
-| `cmd/api` | 15.8% |
-| **total** | **73.5%** |
+| `cmd/collector` | 31.7% |
+| `cmd/api` | 29.7% |
+| `cmd/streamer` | 19.1% |
+| **total** | **72.5%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
@@ -400,8 +554,11 @@ first use - no manual tool installation step is required.
 
 ```sh
 make docker-build
-# push/tag the three images for your cluster's registry, matching
-# deployments/helm/gpu-telemetry/values.yaml's image.repository/tag
+# Local minikube/kind: load the images into the cluster's own runtime
+# (e.g. `eval $(minikube docker-env) && make docker-build`, or
+# `kind load docker-image ...`) - no registry needed, see "Architecture &
+# design considerations" > "Pushing images to a registry / Artifactory"
+# for the remote-cluster path instead.
 
 helm install gpu-telemetry deployments/helm/gpu-telemetry \
   --set streamer.replicaCount=3 \
@@ -437,6 +594,15 @@ curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?start_time=2026-12-16T0
 curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?metric_name=DCGM_FI_DEV_GPU_UTIL&limit=10"
 curl "http://localhost:8080/api/v1/gpus/<uuid>/summary"
 curl "http://localhost:8080/api/v1/fleet/summary"
+curl http://localhost:8080/livez    # deeper than /healthz - actually calls into the store
+
+# With --api-key set on the api binary (off by default - see
+# "Production hardening pass" above), every curl above except /healthz
+# and /livez needs:
+curl -H "X-API-Key: <key>" http://localhost:8080/api/v1/gpus
+
+# With --health-addr set on the broker/collector (--role=broker shown):
+curl http://localhost:9190/stats    # per-partition queue depth/delivered/acked/nacked/dropped
 ```
 
 Or with Docker Compose (builds all three images and wires one broker, two

@@ -254,6 +254,32 @@
                     }
                 }
             }
+        },
+        "/livez": {
+            "get": {
+                "description": "Deeper than /healthz: actually calls into the store, rather than just confirming the HTTP listener is up. /healthz would still report \"ok\" even if the store's internal lock were wedged, since it never touches the store at all; this does, so a livenessProbe here (unlike one on /healthz) can actually observe that specific hang - via this request simply never completing, since MemoryStore's lock itself isn't ctx-aware, so the probe's own timeoutSeconds (not this handler) is what bounds the wait.",
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "ops"
+                ],
+                "summary": "Liveness check",
+                "responses": {
+                    "200": {
+                        "description": "alive",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "stalled",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {

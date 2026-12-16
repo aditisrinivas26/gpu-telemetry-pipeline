@@ -1,3 +1,12 @@
+# global.imageRegistry is empty by default: locally (minikube/kind), images
+# are built directly into the cluster's own Docker daemon and referenced by
+# bare "repository:tag", with no registry host at all. Set this (e.g.
+# ghcr.io/you, or your Artifactory host/path) to deploy to any cluster that
+# isn't local - see README.md's "Pushing images to a registry" section for
+# the full workflow (build, tag, push, then --set this value).
+global:
+  imageRegistry: ""
+
 # Pipeline-wide settings, rendered into a ConfigMap (templates/configmap.yaml)
 # and consumed by every component via envFrom + Kubernetes' native $(VAR)
 # argument substitution - no shell required, which matters because the
@@ -17,7 +26,13 @@ pipeline:
 broker:
   listenPort: 9090
   healthPort: 8081
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 # Streamers simulate DCGM exporters replaying data/dcgm_metrics_*.csv
 # (baked into the streamer image). replicaCount can be scaled from 1-10;
@@ -34,7 +49,13 @@ streamer:
     repository: gpu-telemetry-streamer
     tag: latest
     pullPolicy: IfNotPresent
-  resources: {}
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
 
 # Collectors consume the broker's topic and forward parsed telemetry to the
 # API gateway's ingest endpoint. replicaCount can be scaled from 1-10, same
@@ -46,7 +67,13 @@ collector:
     repository: gpu-telemetry-collector
     tag: latest
     pullPolicy: IfNotPresent
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
 
 # The API gateway owns the queryable store and serves the public REST API.
 # It is not horizontally scaled in this exercise (the in-memory store lives
@@ -57,10 +84,43 @@ api:
   # Per-GPU retention cap (oldest samples are evicted beyond this); keeps a
   # long-running API process's memory bounded regardless of stream volume.
   maxSamplesPerGPU: 10000
+  # Durably persists every ingested entry to a write-ahead log on this PVC
+  # and replays it on startup, so a pod restart doesn't lose telemetry -
+  # addressing the single-in-memory-instance "known limitation" (see
+  # README.md). Requires a cluster with a default StorageClass (true for
+  # minikube/kind out of the box); set enabled: false (e.g. --set
+  # api.persistence.enabled=false) to fall back to the original
+  # in-memory-only behavior if your cluster has none, or you simply don't
+  # need telemetry to survive a restart.
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClassName: "" # empty = cluster default
+  # Off by default so the documented zero-config curl workflow in
+  # README.md keeps working untouched; turn this on before exposing the
+  # API past a trusted internal network. apiKey empty + enabled: true
+  # makes the chart generate a random one into a Secret (reused across
+  # `helm upgrade`, not rotated on every one - see api-secret.yaml);
+  # setting apiKey explicitly uses that value instead. Either way, fetch
+  # it with:
+  #   kubectl get secret <release>-gpu-telemetry-api-auth -o jsonpath='{.data.api-key}' | base64 -d
+  # and send it back as `X-API-Key: <value>` on every public query
+  # endpoint (not the internal ingest endpoint - see
+  # internal/apiserver/auth.go's doc comment for why that's out of scope
+  # here).
+  auth:
+    enabled: false
+    apiKey: ""
   service:
     type: ClusterIP
   image:
     repository: gpu-telemetry-api
     tag: latest
     pullPolicy: IfNotPresent
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi

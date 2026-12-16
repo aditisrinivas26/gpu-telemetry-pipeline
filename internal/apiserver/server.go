@@ -24,21 +24,26 @@ const (
 	pathFleetSummary = "/api/v1/fleet/summary"
 	pathIngest       = store.IngestPath
 	pathHealthz      = "/healthz"
+	pathLivez        = "/livez"
 )
 
 // New builds the HTTP handler for the API gateway. reader serves the public
 // query endpoints; writer backs the internal ingest endpoint collectors
-// call. Both are typically the same *store.MemoryStore instance.
-func New(reader store.Reader, writer store.Writer) http.Handler {
+// call. Both are typically the same *store.MemoryStore instance. apiKey,
+// if non-empty, requires a matching `X-API-Key` header on the public
+// query endpoints (see requireAPIKey); empty (the default) disables auth
+// entirely, preserving the documented zero-config workflow.
+func New(reader store.Reader, writer store.Writer, apiKey string) http.Handler {
 	s := &server{reader: reader, writer: writer}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+pathListGPUs, s.listGPUs)
-	mux.HandleFunc("GET "+pathTelemetry, s.getTelemetry)
-	mux.HandleFunc("GET "+pathGPUSummary, s.getGPUSummary)
-	mux.HandleFunc("GET "+pathFleetSummary, s.getFleetSummary)
-	mux.HandleFunc("POST "+pathIngest, s.ingest)
+	mux.Handle("GET "+pathListGPUs, requireAPIKey(apiKey, http.HandlerFunc(s.listGPUs)))
+	mux.Handle("GET "+pathTelemetry, requireAPIKey(apiKey, http.HandlerFunc(s.getTelemetry)))
+	mux.Handle("GET "+pathGPUSummary, requireAPIKey(apiKey, http.HandlerFunc(s.getGPUSummary)))
+	mux.Handle("GET "+pathFleetSummary, requireAPIKey(apiKey, http.HandlerFunc(s.getFleetSummary)))
+	mux.HandleFunc("POST "+pathIngest, s.ingest) // internal, not behind apiKey - see requireAPIKey's doc comment
 	mux.HandleFunc("GET "+pathHealthz, s.healthz)
+	mux.HandleFunc("GET "+pathLivez, s.livez)
 	return withRequestLogging(mux)
 }
 

@@ -1,0 +1,71 @@
+# One PodDisruptionBudget per component (not per shard Deployment): a PDB
+# selects by label, so a single one here already applies across however
+# many streamer/collector shard Deployments exist, with no need to
+# generate one per shard the way the Deployments themselves must be.
+#
+# maxUnavailable: 1, not minAvailable, and deliberately so: every one of
+# these components runs as single-replica Deployments (each shard is its
+# own 1-replica Deployment; the broker and api are single-replica by
+# design - see README "Known limitations"). A minAvailable: 1 PDB on a
+# 1-replica workload can never be voluntarily disrupted at all, which
+# blocks legitimate cluster maintenance (node drains, upgrades) forever
+# waiting on a budget that can never be satisfied - a well-known PDB
+# footgun for singletons. maxUnavailable: 1 instead explicitly permits
+# that one pod to be drained, while still preventing two unrelated
+# voluntary disruptions from compounding and taking out more than one
+# shard/replica of a kind at the same moment.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: broker
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-api
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-streamer
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: streamer
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: streamer
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-collector
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: collector
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: collector
