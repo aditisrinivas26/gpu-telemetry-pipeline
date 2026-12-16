@@ -363,7 +363,7 @@ make openapi          # (re)generate api/swagger.json and api/swagger.yaml via s
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (119
+`make test` runs every package's unit tests with the race detector (120
 tests, zero race warnings as of this pass). Current per-package coverage:
 
 | Package | Coverage |
@@ -372,11 +372,11 @@ tests, zero race warnings as of this pass). Current per-package coverage:
 | `internal/healthz` | 96.4% |
 | `internal/telemetry` | 90.0% |
 | `internal/apiserver` | 88.5% |
-| `internal/mq` | 85.1% |
-| `cmd/collector` | 35.3% |
+| `internal/mq` | 85.5% |
+| `cmd/collector` | 33.3% |
 | `cmd/streamer` | 20.3% |
 | `cmd/api` | 15.8% |
-| **total** | **74.1%** |
+| **total** | **73.5%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
@@ -540,6 +540,13 @@ flagged here rather than glossed over. A later pass (Entry 3 in
 after confirming - by reading the existing repo, not by assumption - that
 the Dockerfiles, replica-count scaling, and most of the README content
 this round asked for already existed from Entries 1-2.
+
+*(Update, Entries 6-9: a Docker daemon and a real Kubernetes cluster
+- `minikube` via Colima - did eventually become available in a later
+session, so `make docker-build` and a full live deployment, including
+scaling to 10/10 replicas and killing/replacing the broker pod, have
+since actually been run; see `docs/K8S_E2E_REPORT.md`,
+`docs/K8S_E2E_REPORT_2.md`, and `PROMPTS_LOG.md`.)*
 
 **What wasn't AI-automated:** the actual choice of architecture for
 cross-process queue + store sharing (described above), the decision to
