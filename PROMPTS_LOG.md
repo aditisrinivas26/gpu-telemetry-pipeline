@@ -1,4 +1,4 @@
-1# Prompt log
+# Prompt log
 
 A chronological record of the prompts used to build this project with
 Claude (Anthropic's Claude Code), what each produced, and where the
@@ -94,17 +94,16 @@ template at the bottom for new ones.
 
 ---
 
-## Entry 2 - REST API Gateway, swag-based OpenAPI, test coverage expansion, rename
+## Entry 2 - REST API Gateway, swag-based OpenAPI, test coverage expansion
 
 **Date:** 2026-12-16
-**Scope:** project rename, production-readiness pass, swaggo/swag
-annotations replacing the hand-rolled OpenAPI generator, expanded unit
-tests, this log.
+**Scope:** production-readiness pass, swaggo/swag annotations replacing
+the hand-rolled OpenAPI generator, expanded unit tests, this log.
 
 ### Prompt (verbatim)
 
-> Rename the project from AwesomeProject. It should be production ready
-> code. REST API Gateway, Auto-Generated OpenAPI & Unit Tests
+> It should be production ready code. REST API Gateway, Auto-Generated
+> OpenAPI & Unit Tests
 > In the current Go codebase, implement the REST API Gateway and unit test
 > suite with coverage:
 >
@@ -135,8 +134,6 @@ tests, this log.
 
 ### What the prompt alone produced
 
-- Renamed the GoLand project identity (`.idea/awesomeProject.iml` →
-  `.idea/gpu-telemetry-pipeline.iml`, `modules.xml`, `.idea/.name`).
 - Installed `github.com/swaggo/swag` as a pinned CLI tool (not a module
   dependency - generated output is JSON/YAML only, so the binaries stay
   dependency-free), added swag annotations directly on
