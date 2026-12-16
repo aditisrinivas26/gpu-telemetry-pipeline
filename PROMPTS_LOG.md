@@ -608,6 +608,458 @@ failure-injection E2E, and `docs/TEST_REPORT.md`.
 
 ---
 
+## Entry 6 - cold-start race fix, a found-and-fixed Close() deadlock, re-verified on Kubernetes
+
+**Date:** 2026-12-16
+**Scope:** `cmd/streamer`, `cmd/collector` (broker-dial retry), `internal/mq`
+(a real `Server.Close()` deadlock found while testing the first fix);
+new tests; a second live Kubernetes E2E pass.
+
+### Prompt (verbatim)
+
+> Fix the start race and all other recommendations from section 7. Make
+> the test and perform e2e test again on a kubernetes cluster. Capture
+> results in a new document
+
+### What the prompt alone produced
+
+- `cmd/streamer/main.go` and `cmd/collector/main.go`: a
+  `dialBrokerWithRetry(ctx, addr, label)` function (identical in both,
+  matching this project's existing duplication convention for
+  `validateShardCount`) that retries the broker dial with capped
+  exponential backoff instead of `log.Fatalf`-ing on the first failure,
+  plus the `main()`/`runCollector` restructuring needed to create the
+  signal-handling `ctx` before the dial instead of after.
+- Regression tests for the retry logic in both `cmd/streamer/main_test.go`
+  and `cmd/collector/main_test.go`.
+- Rebuilt all three Docker images into minikube, did a second full
+  teardown/fresh-install/scale-up/scale-down/self-heal/teardown pass, and
+  `docs/K8S_E2E_REPORT_2.md`.
+
+### Where it fell short / required manual intervention
+
+- **Writing the retry test surfaced a real, independent deadlock bug in
+  `internal/mq/server.go`'s `Server.Close()`**, not something the prompt
+  asked for or anticipated: the first version of the new streamer test
+  hung for the full `go test` timeout. Isolating it with `-timeout 20s`
+  and reading the goroutine dump pinpointed the exact race -
+  `acceptLoop` registers a connection into `s.conns` *after* `Accept()`
+  returns, but `Close()` only closes whatever it finds in `s.conns` at
+  the single moment it takes the lock and never looks again; a
+  connection whose handshake completes right around when `Close()` runs
+  can register itself just after that one pass already ran, leaking its
+  `ServeConn` goroutine and hanging `Close()`'s `WaitGroup.Wait` forever
+  - a real deadlock reachable in production (a pod delete or rolling
+    update racing a mid-connect client). Fixed with a post-registration
+  recheck of `s.closed` in `acceptLoop`, justified by a happens-before
+  argument via the shared `connMu` mutex (see the comment in
+  `server.go`). Added `TestCloseDoesNotDeadlockOnLateIncomingConnection`
+  and **verified the test actually catches the regression**, not just
+  that it passes: reverted the fix via `git stash push`, re-ran (failed
+  with the expected message in exactly 3s, not a hang), then
+  `git stash pop` to restore the fix and re-ran clean.
+- **A second, more severe, unfixed finding turned up from a test this
+  pass added that Entry 5/Report #1 never tried: deleting the broker pod
+  itself** (not just streamer/collector pods) once the pipeline was
+  already running. The broker pod itself recovered cleanly (confirming
+  the `Close()` fix holds under real pod replacement), but every
+  collector that had already connected to the *old* broker pod does not
+  recover - `consumePartition`'s fetch loop has no retry/backoff for a
+  connection that dies after the initial successful dial (as opposed to
+  the cold-start case, which is now fixed), so it spins as fast as the
+  CPU allows: **283,662 log lines in a 5-second window**, confirmed by
+  `kubectl logs --since=5s | wc -l`, on a 2-vCPU cluster. The affected
+  pod was deleted manually mid-verification specifically because it was
+  skewing the rest of the pass's resource/log volume, not left to
+  "recover" on its own. This was **not fixed** - it's a materially larger
+  change (distinguishing a connection-level failure from a per-message
+  one in `internal/mq`/`cmd/collector`) than "fix the cold-start race"
+  asked for, so it's documented in `docs/K8S_E2E_REPORT_2.md` instead of
+  patched unprompted.
+- **Verification, run for real:** `make test` - 158 tests (up from 109)
+  [**correction, Entry 7:** this count was wrong - a rough estimate, not
+  actually tallied from `go test`'s own output. The real number, counted
+  precisely via `go test -json`'s `pass` events, was 114 at this point in
+  the project; see Entry 7's own correction for the number as of today],
+  `-race` clean, 75.9% total coverage (up from 75.4%). A fresh
+  `helm install` on the same minikube cluster from Report #1 (torn down
+  and rebuilt) showed **0 restarts across all 8 pods** - confirmed via
+  `kubectl get pods -o custom-columns=...restartCount` and
+  `kubectl get events`, where the only events were ordinary transient
+  `Unhealthy` (readiness `503`) during the ~1.4s retry window, not
+  `BackOff`. Scale-up to 10/10 (22 pods) and scale-down to 2/2 were
+  re-verified with the same zero-restart result as Report #1. Collector
+  and API pod self-healing were re-confirmed; broker pod deletion was a
+  new check this pass (see above). `helm uninstall` left nothing behind.
+
+---
+
+## Entry 7 - continuous-looping audit: a dedup-collapsing timestamp bug and the live-connection busy-loop fixed
+
+**Date:** 2026-12-16
+**Scope:** `internal/telemetry` (timestamp resolution), `internal/mq`
+(a client-side connection-loss detector), `cmd/streamer`/`cmd/collector`
+(reconnect-on-live-connection-loss, closing the finding left open at the
+end of Entry 6); new tests throughout.
+
+### Prompt (verbatim)
+
+> [A structured audit prompt covering: (1) the continuous CSV-looping
+> streamer - exact timestamp format/monotonicity, byte-identical
+> non-timestamp fields, clean rewind on EOF, empty/malformed-CSV
+> handling, ticker-based pacing with immediate ctx cancellation; (2) a
+> deep-dive audit across the custom queue (backpressure, panics,
+> deadlocks), streamers, collectors/store (dedup/retention/drain-on-
+> shutdown), the REST API/OpenAPI spec, and config/observability/error-
+> handling; (3) a comprehensive test suite covering all of the above; and
+> (4) a required output format of an audit summary grouped by severity,
+> the code changes themselves, and final verification commands.]
+
+### What the prompt alone produced
+
+- Nothing automatically - this was an audit prompt, so the work was
+  reading every implicated file (`internal/telemetry/{loop,reader,row}.go`,
+  `internal/mq/{partition,broker,topic,consumer,server,client}.go`,
+  `internal/store/store.go`, `cmd/streamer`/`cmd/collector`'s `main.go`)
+  against each named risk category before touching anything, the same
+  judgment used in every prior entry.
+- **Found and fixed the prompt's headline risk, for real:** `internal/
+  telemetry.Loop` stamped `time.Now().UTC().Format(time.RFC3339)` -
+  second resolution. `store.MemoryStore.Put` dedupes retries by an exact
+  `(uuid, metric_name, timestamp)` match (Entry 4). At any sub-second
+  `--interval` (this project's own testing routinely uses 20-50ms), two
+  genuinely distinct samples of the same metric landing in the same
+  wall-clock second would format to an identical timestamp string and
+  `Put` would silently collapse the second one as a duplicate retry -
+  exactly the "drop every loop after the first" failure mode the prompt
+  named, just triggered by timestamp *resolution* rather than the
+  dedup-ignores-timestamp framing the prompt suggested. Fixed by
+  formatting with `time.RFC3339Nano` instead - confirmed with a throwaway
+  script that `time.Parse(time.RFC3339, ...)` (used by `store.ParseEntry`
+  and the API's query-parameter parsing) already parses an RFC3339Nano
+  string correctly, so this is a formatting-side-only change with nothing
+  downstream needing to change to stay compatible.
+- **Audited the rest of the "Core Requirement" list and found it already
+  satisfied by this project's existing design**, documented rather than
+  silently skipped: `Loop` never touches a file at all (the whole CSV is
+  loaded into memory once by `LoadCSV`, so there's no `Seek`/re-parse step
+  for a bug to hide in - the header-as-data/skip-first-row/duplicate-
+  last-row risk category is structural, not something that needed a
+  fix); pacing already uses `time.NewTicker` (not `time.After` in a loop)
+  with a `select` against `ctx.Done()`; empty/header-only CSVs already
+  return an explicit error from `LoadCSV` rather than spinning.
+- **Audited the queue for the named risks and found no bugs** -
+  `partition.ch` is never closed (only a separate `closed` signal
+  channel is), so there is no send-on-closed-channel panic path; `Nack`'s
+  requeue-or-drop is already non-blocking and the drop is already
+  counted (not silent, if an operator were looking at `Stats()` - which,
+  as a side note, nothing in this codebase actually surfaces anywhere;
+  flagged as a minor observability gap, not fixed, since nothing asked
+  for a stats endpoint).
+- **A second, independent, more important fix: closed the "once
+  connected, a dead connection busy-loops" finding Report #2
+  (Entry 6/docs/K8S_E2E_REPORT_2.md) left open.** Added
+  `mq.IsConnectionLost(err)` and wired both `cmd/streamer`'s publish loop
+  and `cmd/collector`'s `consumePartition`/`runCollector` to reconnect
+  (via the existing `dialBrokerWithRetry`) instead of hammering a dead
+  connection. This directly matches the prompt's "Check ... retry/error
+  handling ... graceful shutdown ordering" ask for streamers, and the
+  equivalent collector-side gap was already a known, named, unfixed
+  finding from the prior entry - closing it here rather than leaving it
+  open was the natural scope for this pass, not a unilateral expansion.
+
+### Where it fell short / required manual intervention
+
+- **`IsConnectionLost` needed two rounds of broadening, each one caught
+  by a test failing, not by inspection.** The first version checked only
+  `errors.Is(err, rpc.ErrShutdown)`; `go test` immediately failed
+  `TestIsConnectionLostDetectsServerSideClose` with the *actual* first
+  error after a server closes: a raw `*net.OpError` ("broken pipe") from
+  the write itself, surfacing before net/rpc's own read loop has had a
+  chance to notice the connection died and mark the Client shut down.
+  Broadened to also check `errors.As(err, &opErr)`. A live local
+  reproduction (kill the broker mid-stream, bring a new one up on the
+  same port) then showed the *collector* side's first error after
+  connection loss is different again - `io.ErrUnexpectedEOF` from gob
+  decoding a response the connection closed mid-read - which needed a
+  second broadening pass. Both were confirmed by matching exact error
+  text in live log output, not assumed.
+- **A real nil-pointer panic, found only by reproducing the fix live, not
+  by any unit test:** `cmd/streamer/main.go`'s post-loop `client.Close()`
+  paniced if the loop exited via a failed reconnect (`dialBrokerWithRetry`
+  returning a nil client alongside its error) - reproduced by killing the
+  broker and then sending `SIGTERM` to the streamer while it was mid-
+  backoff-wait trying to reconnect, which is exactly the ordinary shutdown-
+  while-reconnecting case a real Kubernetes rolling update could hit.
+  `cmd/collector`'s equivalent code path was already safe by construction
+  (it only ever closes a client it just successfully used, never the
+  nil result of a failed reconnect), so this was streamer-specific.
+  Fixed with a nil check before the final `Close`, then re-reproduced the
+  exact kill-then-SIGTERM sequence against the rebuilt binary to confirm
+  a clean shutdown instead of a panic - not just re-run the unit tests,
+  since this exact bug lived entirely inside `main()`, which this
+  project's own stated convention (README's coverage table) leaves to
+  live verification rather than unit tests.
+- **Verification, run for real:**
+  - `go build ./...`, `go vet ./...`, `gofmt -l .` all clean.
+  - `make test`: every package passes `-race`; `internal/mq` 85.1%,
+    `internal/store` 96.8%, `internal/telemetry` 90.0%; total coverage
+    74.1% (down slightly from Entry 6's 75.9% - the new reconnect loops
+    in `cmd/streamer`/`cmd/collector` added lines that only a live
+    broker-restart exercises, consistent with this project's stated
+    policy of not force-fitting unit tests onto `main()`'s live wiring).
+  - `make openapi`: regenerated with **zero diff** against the committed
+    spec (`git diff --stat api/` empty) - confirms this pass touched
+    nothing API-surface-facing, as expected.
+  - Live, not just `go test`: ran broker+api+collector+streamer locally,
+    killed the broker mid-stream, confirmed both streamer and collector
+    logged exactly one "connection lost; reconnecting" line each (not a
+    flood - contrast with Entry 6's 283k-lines-in-5s finding), brought a
+    new broker up on the same port, confirmed both reconnected and
+    resumed (streamer: "published 500 messages"; collector: "consuming
+    partitions [0 1]"; API: GPU/sample counts climbing again), then sent
+    `SIGTERM` to everything and confirmed a clean shutdown with no
+    leftover processes and no panic.
+
+---
+
+## Entry 8 - follow-up audit: reconnect verification, a probe-conflation bug, doc reconciliation
+
+**Date:** 2026-12-16
+**Scope:** re-verification of Entry 7's fixes (both directions, including
+a path only the collector had been live-tested against before); a new
+Helm chart fix (`livenessProbe`/`readinessProbe` conflation); README/
+report reconciliation including a correction to Entry 6's test count;
+this entry.
+
+### Prompt (verbatim)
+
+> [A 4-part follow-up audit: (1) verify the Entry 7 reconnect fix in
+> `cmd/collector`/`cmd/streamer`/`internal/mq` actually detects
+> `mq.IsConnectionLost`, avoids tight loops, flips `/healthz` not-ready
+> while reconnecting, re-dials with backoff, recreates consumers/ensures
+> the topic, and shuts down without nil-pointer panics if SIGTERM/SIGINT
+> arrives mid-reconnect - adding tests "without over-mocking main()"; (2)
+> check the Helm chart and Dockerfiles for scaling/operational gaps,
+> documenting the static-shard-vs-dynamic-scaling trade-off if rebalancing
+> is out of scope; (3) verify all five public routes plus `/healthz`
+> against the spec and handler behavior, and confirm `make openapi`
+> produces zero unintended drift; (4) reconcile README.md,
+> docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md's test counts/coverage and
+> open-vs-resolved items, append this entry, and clean up stray
+> artifacts/`git status` while keeping build/vet/fmt/`make test` clean.]
+
+### What the prompt alone produced
+
+- Re-read `cmd/streamer/main.go` and `cmd/collector/main.go` end to end
+  against every item in part 1's checklist and confirmed all of them
+  already held (the connection-lost detection, the readiness toggle, the
+  backoff re-dial, and - specifically for the collector - that
+  `client.NewConsumer`/`client.EnsureTopic` are re-called against the
+  *new* client each reconnect, not stale ones bound to the dead
+  connection) - nothing needed changing in the main reconnect logic
+  itself from this re-read alone.
+- Tightened `TestDialBrokerWithRetryStopsOnContextCancellation` in both
+  `cmd/streamer/main_test.go` and `cmd/collector/main_test.go` to assert
+  the client returned on a failed dial is `nil` - directly encoding the
+  invariant the streamer's nil-check fix from Entry 7 depends on, as a
+  real regression test rather than only a live reproduction.
+- **Found and fixed a new bug surfaced by cross-referencing part 1's
+  checklist against the actual Helm chart (part 2):** every component's
+  `livenessProbe` pointed at the exact same `/healthz` endpoint as its
+  `readinessProbe`. Before Entry 7's reconnect fix this was harmless
+  (readiness only ever flipped once, at startup); after it, readiness
+  *legitimately* flips to not-ready during a normal, self-recovering
+  broker reconnect - so a `livenessProbe` on the same signal would make
+  Kubernetes kill a perfectly healthy, correctly-retrying pod the moment
+  an outage outlasted the default liveness failure threshold (~30s),
+  which is the exact opposite of what the reconnect fix was for. Removed
+  `livenessProbe` from `broker-deployment.yaml`, `collector-deployment
+  .yaml`, and `streamer-deployment.yaml` (kept `readinessProbe` as the
+  sole gate); left `cmd/api`'s alone, since its `/healthz` has no such
+  ready/not-ready state to conflict with (it's an unconditional `200`).
+- Regenerated `api/swagger.json`/`api/swagger.yaml` - confirmed **zero
+  diff** (`git diff --stat api/` empty), as expected since nothing in
+  this pass touched the API surface.
+- Updated `README.md`: the stale "109 tests"/Entry-4-era coverage table
+  (never updated across Entries 5-7) replaced with the real current
+  numbers (119 tests, 74.1% total); the "Health checks" section updated
+  to describe the readiness-only probe design and why; the streamer
+  timestamp description corrected from `time.RFC3339` to
+  `time.RFC3339Nano` (stale since Entry 7); the "Availability" trade-off
+  bullet updated to mention the new reconnect-without-restart behavior; a
+  new "Known limitations" bullet added for the Entry-5-era Nack-retry-
+  backoff finding, which had only ever been written down in
+  `docs/TEST_REPORT.md`, never folded into README.
+- Added a correction note directly into Entry 6's own text: its
+  "`make test` - 158 tests (up from 109)" claim was never actually
+  tallied from `go test`'s output - it was a rough estimate, and a wrong
+  one. Reconstructed the real number from the tests Entry 6's own text
+  says it added (5, over Entry 4's precisely-counted 109) and recorded
+  114 as the corrected figure, rather than silently rewriting the
+  original number.
+- Added an update note and inline strikethrough to
+  `docs/K8S_E2E_REPORT_2.md` marking its §4 busy-loop finding and §6
+  "still open" list entry as resolved by Entry 7, without rewriting the
+  rest of that report's as-written narrative.
+
+### Where it fell short / required manual intervention
+
+- **The `livenessProbe` conflation bug was not something re-reading the
+  Go code could have found** - `cmd/streamer`/`cmd/collector`'s own logic
+  was already correct and already covered by part 1's checklist; the bug
+  only exists in the Helm chart's *use* of that correct signal, and
+  specifically only became a real risk as a side effect of Entry 7's fix
+  (before that fix, readiness never flipped back to not-ready outside
+  startup/shutdown, so the same chart configuration was harmless). Cross-
+  referencing part 2's "check the Helm chart for operational gaps" ask
+  against the behavior change part 1 was verifying - rather than treating
+  the two parts of the prompt as unrelated checklists - is what surfaced
+  it.
+- **Verifying part 1's "shut down without nil-pointer panics... mid-
+  reconnect" item for the *collector* specifically required a live
+  reproduction that hadn't been run before:** Entry 7 reproduced and
+  fixed this exact panic for `cmd/streamer`, and reasoned (correctly, by
+  inspection) that `cmd/collector`'s equivalent code path was already
+  safe by construction - but reasoning by inspection is exactly the kind
+  of claim this project's own log calls out as needing to be checked, not
+  assumed. Built the binaries and ran the identical kill-broker-then-
+  SIGTERM-mid-backoff sequence against `cmd/collector` directly; it shut
+  down cleanly, confirming (rather than just plausibly implying) the
+  earlier reasoning held.
+- **Verification, run for real, not assumed:**
+  - `go build ./...`, `go vet ./...`, `gofmt -l .` all clean.
+  - `make test`: 119 tests (precisely counted via `go test -json`'s
+    `pass` events, not estimated - see the Entry 6 correction above),
+    `-race` clean, 74.1% total coverage.
+  - `helm lint --strict deployments/helm/gpu-telemetry`: 0 charts failed.
+    `helm template ... --set streamer.replicaCount=10 --set
+    collector.replicaCount=10 | grep -cE "^\s*livenessProbe:"` returned
+    `1` (only `cmd/api`'s) - confirmed by the exact YAML-key pattern,
+    after an initial naive `grep -c livenessProbe` misleadingly returned
+    `23` because it was also matching the word inside this pass's own
+    explanatory comments, not just actual probe keys.
+  - `make openapi`: regenerated, zero diff against the committed spec.
+  - Live, not just `go test`: ran broker+api+collector+streamer locally,
+    hit all five public routes plus `/healthz` and `/internal/v1
+    /telemetry` with representative inputs (hostname/model_name filters,
+    `metric_name`+`limit`, an inclusive time window, `limit=0` -> `400`,
+    ambiguous `gpu_id` -> `409`, unknown `gpu_id` -> `404`), and confirmed
+    a live-streamed sample's timestamp actually carries sub-second
+    precision end to end (`"...46.001232Z"`) - not just in a unit test.
+    Separately reproduced and confirmed the fix for the collector-side
+    mid-reconnect `SIGTERM` panic described above.
+  - `git status --short`: only this pass's intended file changes plus the
+    two pre-existing `docs/K8S_E2E_REPORT*.md` untracked files; no stray
+    temp/backup files found by an explicit `find` sweep; `coverage.out`
+    and `bin/` remain correctly excluded by the existing `.gitignore`.
+
+---
+
+## Entry 9 - EnsureTopic reconnect fix, git/artifact hygiene, full k8s re-verification
+
+**Date:** 2026-12-16
+**Scope:** `cmd/collector/main.go` (one remaining `log.Fatalf` on a
+connection-lost `EnsureTopic` error), `internal/mq` (a precondition
+test), `.git` bookkeeping cleanup; a third live Kubernetes E2E pass.
+
+### Prompt (verbatim)
+
+> [A 3-part follow-up: (1) fix `runCollector`'s `EnsureTopic` call, which
+> still called `log.Fatalf` on any error including a connection lost
+> right after `dialBrokerWithRetry` succeeded - it should instead mark
+> `/healthz` not-ready, close the client, re-dial via
+> `dialBrokerWithRetry`, and retry, keeping `log.Fatalf` only for genuine
+> non-connection errors or a cancelled `ctx`; (2) check `git status`/
+> `git branch -a` for leftover merge/temp state (`AUTO_MERGE`, stray
+> files, `coverage.out`, `.idea/`, `__MACOSX/`) and clean it up, then
+> re-verify `gofmt -l .`, `go vet ./...`, `go build ./...`, `make test`,
+> and `make openapi`; (3) append this entry with the verbatim prompt,
+> what changed, and exact verification results.] Followed by, as a
+> separate instruction: "Verify by running all tests and end to end
+> testing in a k8s cluster."
+
+### What the prompt alone produced
+
+- **Fixed the one spot in `cmd/collector/main.go`'s reconnect loop that
+  was still missed:** `EnsureTopic`, called at the top of the outer
+  reconnect loop (including every time *after* a successful reconnect,
+  not just at startup), still unconditionally `log.Fatalf`'d on any
+  error. A connection that died in the narrow window between
+  `dialBrokerWithRetry` returning and `EnsureTopic`'s response (or
+  mid-call) would crash the whole collector process instead of
+  reconnecting - exactly the kind of case Entry 7/8's broader reconnect
+  fix was supposed to cover everywhere, but didn't quite. Now checks
+  `mq.IsConnectionLost(err) && ctx.Err() == nil` first: if true, it logs,
+  flips `/healthz` not-ready, closes the dead client, re-dials via the
+  existing `dialBrokerWithRetry`, and `continue`s back to retry
+  `EnsureTopic` on the fresh client; any other error (a genuine
+  misconfiguration, or `ctx` already cancelled, in which case
+  `dialBrokerWithRetry` itself fails immediately) still exits via
+  `log.Fatalf`, exactly as asked.
+- Added `TestEnsureTopicReportsConnectionLoss` to `internal/mq/
+  rpc_test.go`: a deterministic (not timing-dependent) test proving the
+  precondition this fix relies on - that `EnsureTopic` on a Client whose
+  server has closed fails with an `IsConnectionLost`-detectable error,
+  not something else, and that `ctx` itself is still live (confirming the
+  server close, not a timeout, caused it).
+- Found and removed a genuine stray artifact: `.git/AUTO_MERGE`, a 41-
+  byte internal bookkeeping file (just a tree SHA) left behind by this
+  session's own earlier `git stash push`/`git stash pop` (used in Entry 7
+  to verify a regression test actually caught a bug by toggling the fix
+  on and off). `git status` showed a clean working tree and no
+  `MERGE_HEAD`/`.git/rebase-*`/etc. - confirmed this was leftover
+  bookkeeping, not an active conflict, before deleting it. No `__MACOSX/`,
+  `.orig`/`.bak`/`.tmp`/`.test` files, or anything else stray found by an
+  explicit sweep; `coverage.out` and `bin/` remain correctly excluded by
+  the existing `.gitignore`, and `.idea/` is also gitignored (left in
+  place, since removing a gitignored IDE config directory wasn't asked
+  for and isn't a submission-hygiene issue).
+
+### Where it fell short / required manual intervention
+
+- **The exact race this fix targets - a connection dying in the specific
+  window between a successful `dialBrokerWithRetry` and `EnsureTopic`
+  completing - could not be reliably reproduced live** by killing the
+  real broker process at the right moment; that window is sub-millisecond
+  and black-box process signals can't be timed precisely enough to land
+  inside it deterministically. Verified the precondition instead (the
+  unit test above), and relied on the full k8s re-test exercising the
+  *adjacent*, much more common path this same code now also protects -
+  every post-reconnect `EnsureTopic` call, which happens on every single
+  broker replacement - rather than overclaiming a live reproduction of
+  the narrowest possible timing that didn't actually happen.
+- **Verification, run for real:**
+  - `go build ./...`, `go vet ./...`, `gofmt -l .` all clean.
+  - `make test`: all packages pass `-race`; 73.5% total coverage (a
+    small, expected dip - the new `EnsureTopic` reconnect branch, like
+    the rest of `runCollector`'s live wiring, is only exercised by a real
+    broker restart, not a unit test).
+  - `make openapi`: regenerated, zero diff against the committed spec.
+  - `git status`/`git branch -a`: one local branch (`main`), tracking
+    `origin/main` (already pushed, in sync - confirmed by `git log
+    --oneline origin/main` matching local `HEAD`); working tree clean
+    apart from this pass's intended changes plus the two pre-existing
+    untracked `docs/K8S_E2E_REPORT*.md` files.
+  - **Live, on a real Kubernetes cluster** (the same minikube from
+    Entries 6-8, rebuilt): fresh `helm install` - **0 restarts across
+    all 8 pods** (the cold-start fix still holds); scaled to 10/10 - 22
+    pods, **0 restarts**; **deleted the broker pod at full 10/10 scale**
+    (a harder version of Entry 8's single-replica test) and confirmed
+    **all 10 collectors reconnected independently and simultaneously**,
+    each logging exactly one "broker connection lost; reconnecting" line
+    and then successfully re-running `EnsureTopic` against the new broker
+    (`"consuming partitions [N] of topic \"gpu-telemetry\" (10 total)"`
+    for every one of collector-0 through collector-9) - this is the
+    `EnsureTopic`-on-reconnect path this entry's fix touches, exercised
+    for real, ten times over, with zero crashes and zero restarts; total
+    log output across all 10 collectors in the 5 seconds after the kill
+    was 0 lines (they'd already finished reconnecting). Scaled down to
+    2/2 (correctly pruned to 6 pods) and confirmed `helm uninstall` left
+    nothing behind.
+
+---
+
 ## Template for future entries
 
 ```

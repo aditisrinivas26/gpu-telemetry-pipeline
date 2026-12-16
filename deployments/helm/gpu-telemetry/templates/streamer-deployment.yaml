@@ -53,15 +53,19 @@ spec:
           ports:
             - name: health
               containerPort: {{ $.Values.streamer.healthPort }}
+          # Only a readinessProbe, deliberately: cmd/streamer's /healthz
+          # readiness flag now legitimately flips false whenever it loses
+          # and is gracefully reconnecting to the broker (not just at
+          # startup) - see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
+          # Entry 7. A livenessProbe on that same endpoint would make
+          # Kubernetes kill a perfectly healthy, correctly-retrying pod
+          # the moment a broker outage outlasts the probe's failure
+          # threshold, which is the opposite of the graceful-reconnect
+          # behavior that fix implements.
           readinessProbe:
             httpGet:
               path: /healthz
               port: health
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 5
           resources:
             {{- toYaml $.Values.streamer.resources | nindent 12 }}
 {{- end }}

@@ -19,9 +19,7 @@ func TestLoopWrapsAroundAndStampsTimestamp(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var seen []Row
-	// RFC3339 formatting truncates to whole seconds, so compare against a
-	// floor to avoid a sub-second race against the stamped timestamps.
-	before := time.Now().UTC().Truncate(time.Second)
+	before := time.Now().UTC()
 
 	err := Loop(ctx, rows, time.Millisecond, true, func(_ context.Context, row Row) error {
 		seen = append(seen, row)
@@ -101,6 +99,45 @@ func TestLoopReplacesOnlyTimestamp(t *testing.T) {
 		}
 		if _, err := time.Parse(time.RFC3339, row.Timestamp); err != nil {
 			t.Fatalf("row %d: timestamp %q not RFC3339: %v", i, row.Timestamp, err)
+		}
+	}
+}
+
+// TestLoopTimestampsAreSubSecondDistinguishable is the regression test for
+// a real dedup-collapsing bug: store.MemoryStore.Put treats an incoming
+// entry as a duplicate retry - overwriting rather than accumulating -
+// whenever its (uuid, metric_name, timestamp) exactly matches one already
+// stored. Loop previously formatted with plain RFC3339, which truncates
+// to whole seconds; at any sub-second --interval (this project's own
+// testing routinely uses 20-50ms), two distinct samples landing in the
+// same wall-clock second would stamp identical timestamp strings, so the
+// second would silently collapse onto the first instead of being stored
+// as a new time-series point. Formatting with RFC3339Nano instead fixes
+// this: every stamped timestamp in a tight loop must be unique.
+func TestLoopTimestampsAreSubSecondDistinguishable(t *testing.T) {
+	rows := []Row{{GPUID: "0"}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var seen []string
+	err := Loop(ctx, rows, time.Millisecond, true, func(_ context.Context, row Row) error {
+		seen = append(seen, row.Timestamp)
+		if len(seen) == 20 {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+
+	seenBefore := make(map[string]bool, len(seen))
+	for i, ts := range seen {
+		if seenBefore[ts] {
+			t.Fatalf("row %d: timestamp %q repeats an earlier row's timestamp - insufficient resolution would let store.Put's (uuid, metric_name, timestamp) dedup key silently collapse two distinct samples", i, ts)
+		}
+		seenBefore[ts] = true
+		if _, err := time.Parse(time.RFC3339, ts); err != nil {
+			t.Fatalf("row %d: timestamp %q not RFC3339(Nano)-parseable: %v", i, ts, err)
 		}
 	}
 }

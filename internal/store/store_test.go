@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"gputelemetry/internal/telemetry"
 )
 
 func entryAt(uuid string, t time.Time, value float64) Entry {
@@ -338,6 +340,55 @@ func TestPutDistinctMetricsAtSameTimestampBothKept(t *testing.T) {
 	}
 	if len(entries) != 2 {
 		t.Fatalf("two distinct metrics sampled at the same instant must both be kept, got %d: %+v", len(entries), entries)
+	}
+}
+
+// TestPutKeepsDistinctSamplesFormattedSubSecondApart is the end-to-end
+// regression test for a real dedup-collapsing bug in the
+// streamer-to-store pipeline: two genuinely distinct samples of the same
+// (uuid, metric_name) 500ms apart must stay distinct after being
+// formatted the way internal/telemetry.Loop actually stamps them
+// (RFC3339Nano), parsed back the way store.ParseEntry actually parses
+// them, and Put into the store - at any whole-second-truncating format
+// (the historical plain RFC3339 this project used before the fix), both
+// would format to the identical string and Put's exact (uuid,
+// metric_name, timestamp) dedup key would silently collapse the second
+// onto the first as if it were a duplicate retry.
+func TestPutKeepsDistinctSamplesFormattedSubSecondApart(t *testing.T) {
+	base := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	t1 := base
+	t2 := base.Add(500 * time.Millisecond) // same wall-clock second as t1
+
+	row1 := telemetry.Row{Timestamp: t1.Format(time.RFC3339Nano), MetricName: "DCGM_FI_DEV_GPU_UTIL", UUID: "gpu-1", GPUID: "0", Hostname: "host-a", Value: "1"}
+	row2 := telemetry.Row{Timestamp: t2.Format(time.RFC3339Nano), MetricName: "DCGM_FI_DEV_GPU_UTIL", UUID: "gpu-1", GPUID: "0", Hostname: "host-a", Value: "2"}
+
+	e1, err := ParseEntry(row1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := ParseEntry(row2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e1.Timestamp.Equal(e2.Timestamp) {
+		t.Fatalf("test setup: t1 and t2 must differ after the format/parse round-trip, both parsed to %s", e1.Timestamp)
+	}
+
+	s := NewMemoryStore()
+	ctx := context.Background()
+	if err := s.Put(ctx, e1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, e2); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := s.Query(ctx, "gpu-1", QueryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 distinct entries 500ms apart (same second), got %d: %+v", len(entries), entries)
 	}
 }
 

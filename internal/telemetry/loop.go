@@ -16,8 +16,23 @@ var ErrNoRows = errors.New("telemetry: no rows to stream")
 type PublishFunc func(ctx context.Context, row Row) error
 
 // Loop streams rows: it replaces each row's Timestamp with time.Now().UTC()
-// formatted as RFC3339, hands the row to publish, then waits interval
-// before moving to the next row. When loop is true it wraps back to the
+// formatted as RFC3339Nano, hands the row to publish, then waits interval
+// before moving to the next row. RFC3339Nano (not plain RFC3339, which
+// truncates to whole seconds) matters here specifically because
+// store.MemoryStore.Put dedupes retries by an exact (uuid, metric_name,
+// timestamp) match: at a sub-second --interval (routine in this project's
+// own testing, e.g. 20-50ms), a second-resolution timestamp would make two
+// genuinely distinct samples of the same metric collide onto an identical
+// stored string whenever they land in the same wall-clock second, which
+// Put would then silently collapse as if the second one were a duplicate
+// retry of the first - every sample in that second lost, not just the
+// "second loop onward" shape the risk is usually described as.
+// time.Parse(time.RFC3339, ...) - used by store.ParseEntry and the API's
+// start_time/end_time query parsing - already parses an RFC3339Nano string
+// correctly (Go's time.Parse recognizes a fractional-second suffix
+// regardless of whether the layout spells one out), so this is a
+// formatting-side-only change; nothing downstream needed to change to stay
+// compatible. When loop is true it wraps back to the
 // start once it reaches the end, so a finite CSV simulates an unending
 // stream (the default, and the only mode that ever returns nil - it keeps
 // going until ctx is cancelled or publish fails). When loop is false it
@@ -40,7 +55,7 @@ func Loop(ctx context.Context, rows []Row, interval time.Duration, loop bool, pu
 			return nil
 		}
 		row := rows[i%len(rows)]
-		row.Timestamp = time.Now().UTC().Format(time.RFC3339)
+		row.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 
 		if err := publish(ctx, row); err != nil {
 			return err

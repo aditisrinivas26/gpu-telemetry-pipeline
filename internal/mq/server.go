@@ -76,6 +76,24 @@ func (s *Server) acceptLoop() {
 		s.conns[conn] = struct{}{}
 		s.connMu.Unlock()
 
+		// Close() closes every conn it finds registered at the moment it
+		// takes connMu, then never revisits the map again. A connection
+		// accepted concurrently with Close() registers itself (just
+		// above) and can do so *after* that one pass already ran, in
+		// which case Close() would never close it and its handler
+		// goroutine would block forever reading - deadlocking Close()'s
+		// WaitGroup.Wait. Checking s.closed here, after registering, is
+		// enough to close the gap: since both this check and Close()'s
+		// closing loop serialize on connMu, and close(s.closed) in
+		// Close() happens-before its own connMu lock, this check is
+		// guaranteed to observe s.closed as closed whenever Close()'s
+		// loop already ran without seeing this conn.
+		select {
+		case <-s.closed:
+			_ = conn.Close()
+		default:
+		}
+
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()

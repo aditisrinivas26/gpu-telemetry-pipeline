@@ -44,14 +44,23 @@ spec:
               containerPort: {{ .Values.broker.listenPort }}
             - name: health
               containerPort: {{ .Values.broker.healthPort }}
+          # Only a readinessProbe: internal/healthz's one ready/not-ready
+          # flag is the same signal whether the process is still starting
+          # up or (for collector/streamer, which share this binary) has
+          # lost and is gracefully reconnecting to a dependency - neither
+          # means the process itself is broken and needs killing, which is
+          # what a livenessProbe is for. A livenessProbe on the same
+          # endpoint would make Kubernetes restart a perfectly healthy pod
+          # that's correctly retrying, the moment a transient outage
+          # outlasts the probe's failure threshold - the opposite of the
+          # graceful-reconnect behavior cmd/collector and cmd/streamer
+          # implement (see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
+          # Entry 7). Add a livenessProbe here only once there's a signal
+          # that's genuinely distinct from readiness (e.g. a stuck/
+          # deadlocked event loop), not before.
           readinessProbe:
             httpGet:
               path: /healthz
               port: health
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 5
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}

@@ -2,6 +2,9 @@ package mq
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/rpc"
 	"time"
 )
@@ -26,6 +29,34 @@ func Dial(addr string) (*Client, error) {
 // Close closes the underlying connection. Any blocked Fetch/Publish calls
 // unblock with an error once this returns.
 func (c *Client) Close() error { return c.rpc.Close() }
+
+// IsConnectionLost reports whether err means this Client's underlying
+// connection has died (e.g. the broker process was restarted) rather than
+// an ordinary per-call failure (a bad request, a timeout, a cancelled
+// ctx), so a caller knows to Close this Client and dial a new one (see
+// cmd/streamer's and cmd/collector's dialBrokerWithRetry) instead of
+// retrying calls on it, which would otherwise fail identically forever.
+//
+// Several distinct errors can surface depending on which side of the
+// connection notices first and exactly when, and all must be checked:
+// net/rpc permanently marks a Client as shut down the moment its read
+// loop notices the connection failed, and every call made afterward -
+// pending or new - fails with rpc.ErrShutdown; but the call made right as
+// the connection breaks can instead fail synchronously with a raw
+// *net.OpError from the write itself (e.g. "broken pipe") on the
+// producer side, or with io.EOF/io.ErrUnexpectedEOF from gob decoding a
+// response that the connection closed mid-read on the consumer side -
+// both observed live from the two sides of this exact race (see
+// docs/K8S_E2E_REPORT_2.md). Treating only rpc.ErrShutdown as the signal -
+// which net/rpc's own naming suggests, and which is what this function
+// originally did - misses all of those first-failure cases.
+func IsConnectionLost(err error) bool {
+	if errors.Is(err, rpc.ErrShutdown) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
 
 // call bridges net/rpc's Go()/Call-channel API to context cancellation: if
 // ctx is done before the server replies, call returns ctx.Err() immediately

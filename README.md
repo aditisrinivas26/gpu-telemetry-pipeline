@@ -79,8 +79,19 @@ rows - cheap), skipping and counting any malformed lines rather than
 aborting. `telemetry.Loop` then streams forever: it replays rows in order,
 wrapping back to the start once it reaches the end (simulating a
 continuous feed from a finite sample file), replacing only `timestamp`
-with `time.Now().UTC().Format(time.RFC3339)` before handing the row to a
-publish callback, then waiting `--interval` before the next row. The
+with `time.Now().UTC().Format(time.RFC3339Nano)` before handing the row to
+a publish callback, then waiting `--interval` before the next row.
+RFC3339Nano, not plain RFC3339 (1-second resolution), specifically because
+`store.MemoryStore.Put` dedupes retries by an exact `(uuid, metric_name,
+timestamp)` match (see "Bounded retention"/"Idempotent writes" below): at
+any sub-second `--interval` - routine in this project's own testing,
+20-50ms - a second-resolution timestamp would make two genuinely distinct
+samples of the same metric landing in the same wall-clock second collide
+onto an identical stored string, which `Put` would then silently collapse
+as a duplicate retry instead of a new time-series point. `time.Parse(time
+.RFC3339, ...)` - used by `store.ParseEntry` and the API's `start_time`/
+`end_time` query parsing - already parses an RFC3339Nano string correctly,
+so nothing downstream needed to change to stay compatible. The
 on-the-wire message is the row re-encoded as a single CSV record (same
 quoting rules as the source file), so the collector can decode it with the
 same `encoding/csv` machinery. Graceful shutdown is
@@ -208,9 +219,23 @@ gives all three a tiny opt-in `/healthz` HTTP endpoint instead:
 one host - see "Sample user workflow" below - don't fight over a port) is
 set explicitly in the Helm chart for every component, reporting `503`
 until setup finishes (broker listener up / topic ensured / CSV loaded and
-broker dialed) and `200` afterwards, flipping back to `503` the instant a
-shutdown signal is received - so Kubernetes stops considering a
-terminating pod ready without waiting for the process to fully exit.
+broker dialed) and `200` afterwards. For `cmd/streamer`/`cmd/collector`
+specifically, it also flips back to `503` for as long as they're
+reconnecting after losing their connection to the broker (see "Trade-offs"
+below), and - for all three - the instant a shutdown signal is received -
+so Kubernetes stops considering a pod ready without waiting for it to
+fully exit or reconnect.
+
+The Helm chart gives every component only a `readinessProbe` against this
+endpoint, deliberately with no `livenessProbe`: since the same one
+ready/not-ready flag now legitimately goes `503` during a normal,
+self-recovering broker reconnect - not just at startup or shutdown - a
+`livenessProbe` on it would make Kubernetes kill a perfectly healthy,
+correctly-retrying pod the moment an outage outlasted the probe's failure
+threshold, undoing the whole point of reconnecting gracefully. `cmd/api`'s
+`/healthz` has no such ready/not-ready state (it's an unconditional `200`
+once the process can answer HTTP at all), so a `livenessProbe` there is
+harmless; it's the only component that still has one.
 
 ### Trade-offs: scale, performance, backpressure & availability
 
@@ -257,8 +282,14 @@ terminating pod ready without waiting for the process to fully exit.
   to 10 replicas costs only its shard's throughput, not correctness, and
   Kubernetes restarts that shard's single-replica Deployment with the same
   `--shard-index` it always had (baked into the Deployment's spec, not
-  derived from anything at runtime). See "Known limitations" below for what
-  a production hardening pass would change first.
+  derived from anything at runtime). A streamer/collector doesn't even
+  need to be restarted when the *broker* is what comes back - both detect
+  a lost connection (`mq.IsConnectionLost`) and reconnect on their own via
+  the same retry-with-backoff dial used at startup, flipping `/healthz` to
+  not-ready for the duration rather than crashing or spinning; confirmed
+  live by killing and replacing a broker mid-stream (see PROMPTS_LOG.md
+  Entry 7 and docs/K8S_E2E_REPORT_2.md). See "Known limitations" below for
+  what a production hardening pass would change first.
 
 ### Known limitations (explicitly out of scope for this exercise)
 
@@ -281,6 +312,18 @@ terminating pod ready without waiting for the process to fully exit.
   landed last, since there's no vector clock or write-time tiebreaker to
   distinguish "retry of the same observation" from "a newer observation
   that happens to share a timestamp".
+- A collector's `Nack`-triggered redelivery of a message whose write to
+  the API failed has no backoff: if the API is down for a sustained
+  period, the collector retries as fast as the broker will redeliver,
+  observed live at ~57k redelivery attempts in under 10 seconds against a
+  deliberately-killed API (`docs/TEST_REPORT.md`). This is distinct from
+  - and smaller in impact than - the live-broker-connection-loss busy
+  loop fixed in PROMPTS_LOG.md Entry 7 (which had no backoff at all and
+  never recovered without a manual restart): here the broker's own
+  bounded buffer and `Nack`'s best-effort semantics already cap how fast
+  this can spin, and it resolves itself the moment the API comes back,
+  but it would still be worth a capped backoff if this were hardened
+  further.
 - Per-GPU retention is bounded (`--max-samples-per-gpu`, default 10000):
   queries and summaries only ever see the most recent window of samples
   for a given GPU, not its full lifetime history, once that cap is
@@ -320,7 +363,7 @@ make openapi          # (re)generate api/swagger.json and api/swagger.yaml via s
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (109
+`make test` runs every package's unit tests with the race detector (119
 tests, zero race warnings as of this pass). Current per-package coverage:
 
 | Package | Coverage |
@@ -329,19 +372,26 @@ tests, zero race warnings as of this pass). Current per-package coverage:
 | `internal/healthz` | 96.4% |
 | `internal/telemetry` | 90.0% |
 | `internal/apiserver` | 88.5% |
-| `internal/mq` | 84.0% |
-| `cmd/collector` | 30.3% |
+| `internal/mq` | 85.1% |
+| `cmd/collector` | 35.3% |
+| `cmd/streamer` | 20.3% |
 | `cmd/api` | 15.8% |
-| `cmd/streamer` | 6.1% |
-| **total** | **75.4%** |
+| **total** | **74.1%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
 of its testable seams (`cmd/api`'s `buildServer`, `cmd/collector`/
-`cmd/streamer`'s `validateShardCount`/`validateRole` flag validators, and
-`cmd/collector`'s `consumePartition`), but `main()` itself - which binds
-real sockets, dials a real broker, and blocks on OS signals - is
-intentionally left to the live smoke test below rather than mocked out.
+`cmd/streamer`'s `validateShardCount`/`validateRole` flag validators and
+`dialBrokerWithRetry`, and `cmd/collector`'s `consumePartition`), plus
+`internal/mq`'s `IsConnectionLost`, but `main()` itself - which binds real
+sockets, dials a real broker, and blocks on OS signals - is intentionally
+left to the live smoke test below rather than mocked out. Total coverage
+reads slightly lower than earlier passes specifically because of this:
+the reconnect-on-live-connection-loss loops added to `cmd/streamer`'s and
+`cmd/collector`'s `main()` (PROMPTS_LOG.md Entry 7) add lines that only a
+live broker restart exercises, which is deliberately not force-fit into a
+unit test - see "Use of AI assistance" below for how that fix was
+actually verified instead.
 
 `make openapi` installs `swag` (pinned version) into `$GOPATH/bin` on
 first use - no manual tool installation step is required.

@@ -3,6 +3,7 @@ package mq
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"testing"
 	"time"
@@ -177,5 +178,190 @@ func TestServerCloseLeavesNoGoroutines(t *testing.T) {
 			t.Fatalf("goroutine leak: before=%d after=%d", before, after)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestCloseDoesNotDeadlockOnLateIncomingConnection is the regression test
+// for a real deadlock found while hardening cmd/streamer/cmd/collector's
+// broker-dial retry logic (see docs/K8S_E2E_REPORT.md): acceptLoop
+// registers an accepted connection in s.conns *after* Accept() returns,
+// but Close() only closes whatever it finds in s.conns at the single
+// moment it takes connMu, then never looks again. A connection whose
+// TCP handshake completes (so the client's Dial already returns
+// successfully) right around when Close() runs can have its
+// registration land just after Close()'s one-pass closing loop already
+// ran - leaking that connection's ServeConn goroutine and hanging
+// Close()'s WaitGroup.Wait forever, since nothing will ever close that
+// connection or send it another request. This reproduced reliably
+// before the fix (acceptLoop re-checking s.closed right after
+// registering, so it self-closes a connection it registered too late
+// for Close() to have seen).
+func TestCloseDoesNotDeadlockOnLateIncomingConnection(t *testing.T) {
+	addrCh := make(chan string, 1)
+	serverCh := make(chan *Server, 1)
+	go func() {
+		broker := NewBroker()
+		if _, err := broker.CreateTopic("t", 1, 4); err != nil {
+			close(serverCh)
+			return
+		}
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			close(serverCh)
+			return
+		}
+		addr := probe.Addr().String()
+		probe.Close() // nothing is listening on addr yet
+		addrCh <- addr
+
+		time.Sleep(150 * time.Millisecond) // simulate the broker starting late
+		server, err := Listen(addr, broker, 1, 4)
+		if err != nil {
+			close(serverCh)
+			return
+		}
+		serverCh <- server
+	}()
+
+	addr := <-addrCh
+	var client *Client
+	var err error
+	for i := 0; i < 50; i++ {
+		if client, err = Dial(addr); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("never connected to the broker: %v", err)
+	}
+	defer client.Close()
+
+	server := <-serverCh
+	if server == nil {
+		t.Fatal("background Listen failed")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_ = server.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Close() deadlocked on a connection accepted concurrently with Close()")
+	}
+}
+
+// TestIsConnectionLostDetectsServerSideClose is the regression test for
+// the cmd/streamer/cmd/collector reconnect logic: once the server a
+// Client is dialed to goes away, every subsequent call on that Client -
+// not just the one in flight at the moment of closure - must report
+// IsConnectionLost so the caller knows to dial a fresh Client rather than
+// keep retrying calls that can only ever fail the same way again.
+func TestIsConnectionLostDetectsServerSideClose(t *testing.T) {
+	broker := NewBroker()
+	server, err := Listen("127.0.0.1:0", broker, 1, 4)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	if _, err := broker.CreateTopic("t", 1, 4); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	client, err := Dial(server.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	if err := server.Close(); err != nil {
+		t.Fatalf("server close: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := client.Publish(ctx, "t", "k", []byte("v")); err == nil {
+		t.Fatal("want an error publishing on a Client whose server has closed")
+	} else if !IsConnectionLost(err) {
+		t.Fatalf("want IsConnectionLost(err) to be true, got err=%v", err)
+	}
+
+	// A second call must report the same thing - the Client doesn't
+	// recover or flip back to looking healthy on its own.
+	if _, _, err := client.Publish(ctx, "t", "k", []byte("v")); err == nil || !IsConnectionLost(err) {
+		t.Fatalf("want a second call to also report IsConnectionLost, got err=%v", err)
+	}
+}
+
+// TestIsConnectionLostFalseForOrdinaryErrors confirms IsConnectionLost
+// doesn't fire for ordinary, still-connected failures (a cancelled ctx),
+// so callers don't mistake a routine timeout for a dead connection and
+// reconnect unnecessarily.
+func TestIsConnectionLostFalseForOrdinaryErrors(t *testing.T) {
+	broker := NewBroker()
+	server, err := Listen("127.0.0.1:0", broker, 1, 4)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer server.Close()
+	if _, err := broker.CreateTopic("t", 1, 4); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	client, err := Dial(server.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	consumer := client.NewConsumer("t", 0, "c")
+	_, err = consumer.Next(ctx) // empty partition: times out, connection stays healthy
+	if err == nil {
+		t.Fatal("want a timeout error from an empty partition")
+	}
+	if IsConnectionLost(err) {
+		t.Fatalf("want IsConnectionLost to be false for a routine fetch timeout, got err=%v", err)
+	}
+}
+
+// TestEnsureTopicReportsConnectionLoss is the precondition test for
+// cmd/collector's runCollector: if the broker connection dies between a
+// successful dialBrokerWithRetry and the EnsureTopic call that follows it
+// (or mid-call), EnsureTopic must fail in a way IsConnectionLost
+// recognizes, so runCollector can reconnect instead of calling
+// log.Fatalf and crashing the whole process over what a moment later
+// would resolve on its own. EnsureTopic goes through the same call()
+// plumbing as Publish/Next (already covered by
+// TestIsConnectionLostDetectsServerSideClose), but this is the exact
+// call site the fix depends on, so it's asserted directly here too.
+func TestEnsureTopicReportsConnectionLoss(t *testing.T) {
+	broker := NewBroker()
+	server, err := Listen("127.0.0.1:0", broker, 1, 4)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	client, err := Dial(server.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	if err := server.Close(); err != nil {
+		t.Fatalf("server close: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := client.EnsureTopic(ctx, "t", 1, 4); err == nil {
+		t.Fatal("want an error ensuring a topic on a Client whose server has closed")
+	} else if !IsConnectionLost(err) {
+		t.Fatalf("want IsConnectionLost(err) to be true, got err=%v", err)
+	} else if ctx.Err() != nil {
+		t.Fatalf("want ctx to still be live (the server close, not ctx, caused this failure), got ctx.Err()=%v", ctx.Err())
 	}
 }
