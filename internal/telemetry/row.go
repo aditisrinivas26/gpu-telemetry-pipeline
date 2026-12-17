@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Columns lists the CSV header fields in order, matching the DCGM exporter
@@ -70,22 +71,66 @@ func rowFromRecord(rec []string) (Row, error) {
 
 // Encode serializes the row as a single CSV record, matching the quoting
 // rules of the source file so DecodeRow can round-trip it exactly.
+//
+// encoding/csv allocates a 4 KiB bufio buffer per csv.Writer, and the
+// original Encode made a new Writer for every row - 4.3 KB of garbage per
+// message on a path that runs once per published row. The Writer (and the
+// bytes.Buffer it flushes into) are pooled instead; only the returned
+// slice is allocated. See BenchmarkRowEncode.
 func (r Row) Encode() ([]byte, error) {
-	var buf bytes.Buffer
-	w := csv.NewWriter(&buf)
-	if err := w.Write(r.fields()); err != nil {
+	enc := encoderPool.Get().(*rowEncoder)
+	defer encoderPool.Put(enc)
+	enc.buf.Reset()
+	if err := enc.w.Write(r.fields()); err != nil {
 		return nil, err
 	}
-	w.Flush()
-	if err := w.Error(); err != nil {
+	enc.w.Flush()
+	if err := enc.w.Error(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return bytes.Clone(enc.buf.Bytes()), nil
 }
+
+type rowEncoder struct {
+	buf bytes.Buffer
+	w   *csv.Writer
+}
+
+var encoderPool = sync.Pool{New: func() any {
+	e := &rowEncoder{}
+	e.w = csv.NewWriter(&e.buf)
+	return e
+}}
 
 // DecodeRow parses a single CSV-encoded telemetry record, as produced by
 // Row.Encode.
+//
+// Like Encode, it reuses pooled csv.Readers rather than allocating a new
+// one (and its 4 KiB buffer) per message. A pooled reader is only put back
+// when it is provably empty: its InputOffset advanced by exactly len(data),
+// i.e. this record consumed the whole input and nothing is left buffered
+// to leak into the next call. Any error is re-parsed with a fresh reader so
+// the error text (which includes a line number) is exactly what a
+// one-shot reader reports, never a line count accumulated across messages.
 func DecodeRow(data []byte) (Row, error) {
+	dec := decoderPool.Get().(*rowDecoder)
+	start := dec.r.InputOffset()
+	dec.src.Reset(data)
+	rec, err := dec.r.Read()
+	if err != nil || dec.r.InputOffset()-start != int64(len(data)) {
+		// Error, or trailing data after the first record: don't reuse
+		// this reader. A trailing record isn't an error (matching the
+		// original one-shot behavior), so keep the parsed record.
+		if err != nil {
+			return decodeRowOneShot(data)
+		}
+	} else {
+		defer decoderPool.Put(dec)
+	}
+	return rowFromRecord(rec)
+}
+
+func decodeRowOneShot(data []byte) (Row, error) {
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = len(Columns)
 	rec, err := reader.Read()
@@ -94,6 +139,21 @@ func DecodeRow(data []byte) (Row, error) {
 	}
 	return rowFromRecord(rec)
 }
+
+type rowDecoder struct {
+	src *bytes.Reader
+	r   *csv.Reader
+}
+
+var decoderPool = sync.Pool{New: func() any {
+	d := &rowDecoder{src: bytes.NewReader(nil)}
+	d.r = csv.NewReader(d.src)
+	d.r.FieldsPerRecord = len(Columns)
+	// The record slice is reused across reads; rowFromRecord copies the
+	// field strings out of it, so nothing retains the slice itself.
+	d.r.ReuseRecord = true
+	return d
+}}
 
 func isHeader(rec []string) bool {
 	if len(rec) == 0 {

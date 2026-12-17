@@ -49,8 +49,16 @@ func (s *BrokerService) topic(name string) (*Topic, error) {
 	return s.broker.EnsureTopic(name, s.defaultPartitions, s.defaultBufferSize)
 }
 
+// MaxBatchMessages caps FetchBatch/PublishBatch sizes the broker will
+// honor in one call, bounding the memory a single RPC can pin (gob decodes
+// the whole request/reply into memory at once).
+const MaxBatchMessages = 4096
+
 // Publish is the RPC entry point producers call.
 func (s *BrokerService) Publish(args PublishArgs, reply *PublishReply) error {
+	if s.broker.Draining() {
+		return ErrDraining
+	}
 	t, err := s.topic(args.Topic)
 	if err != nil {
 		return err
@@ -61,6 +69,30 @@ func (s *BrokerService) Publish(args PublishArgs, reply *PublishReply) error {
 	}
 	reply.Partition = msg.Partition
 	reply.Offset = msg.Offset
+	return nil
+}
+
+// PublishBatch publishes args.Messages in order, each routed by its own
+// key, in one round trip - the producer-side half of amortizing per-call
+// RPC overhead at high message rates. It stops at the first failure,
+// reporting how many were enqueued before it.
+func (s *BrokerService) PublishBatch(args PublishBatchArgs, reply *PublishBatchReply) error {
+	if s.broker.Draining() {
+		return ErrDraining
+	}
+	if len(args.Messages) > MaxBatchMessages {
+		return fmt.Errorf("mq: batch of %d exceeds MaxBatchMessages (%d)", len(args.Messages), MaxBatchMessages)
+	}
+	t, err := s.topic(args.Topic)
+	if err != nil {
+		return err
+	}
+	for _, kv := range args.Messages {
+		if _, err := t.Publish(context.Background(), kv.Key, kv.Value); err != nil {
+			return err
+		}
+		reply.Published++
+	}
 	return nil
 }
 
@@ -128,6 +160,66 @@ func (s *BrokerService) Fetch(args FetchArgs, reply *FetchReply) error {
 	reply.Value = msg.Value
 	reply.Offset = msg.Offset
 	reply.Partition = msg.Partition
+	return nil
+}
+
+// FetchBatch is Fetch for up to args.MaxMessages messages at once (see
+// FetchBatchArgs). An empty reply.Messages means the long poll timed out.
+func (s *BrokerService) FetchBatch(args FetchBatchArgs, reply *FetchBatchReply) error {
+	c, err := s.consumerFor(args.Topic, args.Partition, args.ConsumerID)
+	if err != nil {
+		return err
+	}
+	timeout := time.Duration(args.TimeoutMillis) * time.Millisecond
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	max := args.MaxMessages
+	if max <= 0 {
+		max = 1
+	}
+	if max > MaxBatchMessages {
+		max = MaxBatchMessages
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	reply.Partition = args.Partition
+	msgs, err := c.NextBatch(ctx, max)
+	if err != nil {
+		if err == context.DeadlineExceeded {
+			return nil
+		}
+		return err
+	}
+	reply.Messages = make([]FetchedMessage, len(msgs))
+	for i, m := range msgs {
+		reply.Messages[i] = FetchedMessage{Key: m.Key, Value: m.Value, Offset: m.Offset}
+	}
+	return nil
+}
+
+// AckBatch acknowledges args.Count messages of one partition at once.
+func (s *BrokerService) AckBatch(args AckBatchArgs, reply *AckReply) error {
+	c, err := s.consumerFor(args.Topic, args.Partition, "")
+	if err != nil {
+		return err
+	}
+	c.AckN(args.Count)
+	return nil
+}
+
+// NackBatch requeues every message in args.Messages (best effort, see
+// Nack), in order.
+func (s *BrokerService) NackBatch(args NackBatchArgs, reply *NackReply) error {
+	c, err := s.consumerFor(args.Topic, args.Partition, "")
+	if err != nil {
+		return err
+	}
+	cause := fmt.Errorf("%s", args.Reason)
+	for _, m := range args.Messages {
+		c.Nack(&Message{Topic: args.Topic, Partition: args.Partition, Key: m.Key, Value: m.Value, Offset: m.Offset}, cause)
+	}
 	return nil
 }
 

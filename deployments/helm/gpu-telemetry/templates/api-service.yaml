@@ -1,3 +1,4 @@
+{{- if not .Values.blueGreen.routerOnly }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -11,6 +12,16 @@ spec:
     {{- include "gpu-telemetry.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: api
   ports:
+    # The app port: public API plus the internal ingest endpoint collectors
+    # POST to (they always use this port, inside the cluster).
     - name: http
       port: {{ .Values.api.port }}
       targetPort: http
+    {{- if .Values.api.envoy.enabled }}
+    # The Envoy edge port: what external clients should use - TLS/mTLS,
+    # timeouts, retries, access logs, and /internal/* refused with 403.
+    - name: edge
+      port: {{ .Values.api.envoy.port }}
+      targetPort: edge
+    {{- end }}
+{{- end }}

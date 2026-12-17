@@ -24,9 +24,23 @@ func (c *Consumer) Next(ctx context.Context) (*Message, error) {
 	return c.partition.next(ctx, c.topic.closed)
 }
 
+// NextBatch blocks until at least one message is available (or ctx/close),
+// then returns it together with up to max-1 more already-buffered messages,
+// in partition order. It never waits for a batch to fill.
+func (c *Consumer) NextBatch(ctx context.Context, max int) ([]*Message, error) {
+	return c.partition.nextBatch(ctx, c.topic.closed, max)
+}
+
 // Ack confirms successful processing of msg.
 func (c *Consumer) Ack(msg *Message) {
-	c.partition.ack()
+	c.partition.ack(1)
+}
+
+// AckN confirms successful processing of n messages at once.
+func (c *Consumer) AckN(n int) {
+	if n > 0 {
+		c.partition.ack(n)
+	}
 }
 
 // Nack reports that msg failed processing. The message is requeued on a

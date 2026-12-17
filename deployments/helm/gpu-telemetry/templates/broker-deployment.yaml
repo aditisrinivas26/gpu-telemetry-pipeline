@@ -4,6 +4,7 @@
 # "Architecture"). It's a single-replica Deployment: it holds the only copy
 # of in-flight, not-yet-acked messages, so running two would split that
 # state, not replicate it.
+{{- if not .Values.blueGreen.routerOnly }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,7 +31,14 @@ spec:
       labels:
         {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: broker
+        {{- include "gpu-telemetry.slotLabel" . | nindent 8 }}
     spec:
+      # Graceful drain on SIGTERM (cmd/collector --drain-timeout): stop
+      # accepting publishes, let collectors empty the buffers, then exit.
+      # The grace period must outlast the drain (enforced at render time).
+      terminationGracePeriodSeconds: {{ .Values.broker.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "gpu-telemetry.podSecurityContext" (dict "root" . "fsGroup" false) | nindent 8 }}
       containers:
         - name: broker
           image: "{{ include "gpu-telemetry.image" (dict "image" .Values.collector.image "global" .Values.global) }}"
@@ -45,6 +53,11 @@ spec:
             - --partitions=$(PARTITIONS)
             - --buffer-size=$(BUFFER_SIZE)
             - --health-addr=:{{ .Values.broker.healthPort }}
+            - --drain-timeout={{ .Values.broker.drainTimeoutSeconds }}s
+            - --log-level=$(LOG_LEVEL)
+            - --progress-interval=$(PROGRESS_INTERVAL)
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           ports:
             - name: mq
               containerPort: {{ .Values.broker.listenPort }}
@@ -77,3 +90,4 @@ spec:
             initialDelaySeconds: 5
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}
+{{- end }}

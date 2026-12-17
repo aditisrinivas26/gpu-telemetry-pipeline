@@ -50,6 +50,22 @@ Kafka-flavored mental model, kept deliberately minimal:
   (`TestServerCloseLeavesNoGoroutines`) that asserts `runtime.NumGoroutine()`
   returns to baseline after `Close()`, including with long-poll fetches
   in flight.
+- **Ordered, gapless offsets.** A per-partition 1-slot semaphore
+  serializes "assign offset, then enqueue", so offsets always match
+  delivery order even with many concurrent publishers, and an abandoned
+  publish never burns an offset (`TestOffsetsMatchDeliveryOrderUnder
+  ConcurrentPublishers`). Ordering guarantees, and why strict FIFO isn't
+  needed, are covered in [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md)
+  section 7.
+- **Batch RPCs.** `PublishBatch`, `FetchBatch` (long-poll for the first
+  message, then drain what's already buffered, never waiting for a batch to
+  fill), `AckBatch` and `NackBatch` amortize the ~100 µs `net/rpc` round
+  trip over up to 4,096 messages. That took a partition consumer from ~5k
+  to ~385k msgs/s.
+- **Graceful drain.** `Broker.StartDraining` makes the RPC
+  `Publish`/`PublishBatch` return `ErrDraining`, while fetches and acks keep
+  working. The broker's SIGTERM path waits (`--drain-timeout`) for
+  collectors to empty the buffers instead of dropping them.
 - **Up to 10 streamers / 10 collectors.** Partition *assignment* is static
   and computed by `mq.AssignPartitions(numPartitions, shardIndex,
   shardCount)`: with N partitions and K collector replicas, replica `i`
@@ -114,7 +130,19 @@ immediately - a livelock, not a retry. `Nack` is reserved for genuinely
 transient failures (a store write that might succeed if retried), where
 the broker's best-effort redelivery gives it another chance. This
 distinction is covered by a regression test
-(`cmd/collector`'s `TestConsumePartitionDropsMalformedWithoutRedelivery`).
+(`internal/collector`'s `TestConsumePartitionDropsMalformedWithoutRedelivery`).
+
+The consume loop lives in `internal/collector` (`PartitionConsumer`), so
+`cmd/loadgen` benchmarks exactly the code production runs. It works in
+**batches** (`--batch-size`, default 100, chart `collector.batchSize`):
+fetch up to N messages, write all valid ones with one `POST` of a JSON
+array (one HTTP request, and one fsync when the store is WAL-backed), then
+Ack the batch. If the store write fails, the batch is Nacked and the
+consumer **backs off** exponentially (100 ms → 5 s) before fetching again;
+it used to hot-loop. On SIGTERM, the batch in flight is always finished:
+fetches run under a deadline, never a cancelled context, so the broker
+can't dequeue a message into a reply nobody reads. See
+docs/DESIGN_ANALYSIS.md section 2.
 
 `store.MemoryStore` is a mutex-guarded map of per-GPU, time-sorted slices
 (binary-search insertion on write, binary-search range queries on read),
@@ -230,10 +258,19 @@ returns `404` (on `/telemetry` and `/summary`); an ambiguous `gpu_id`
 valid but matches nothing returns `200` with `[]`, not an error. An
 empty-or-whitespace-only query parameter (`?metric_name=%20`) is treated
 as absent, not as an error or a literal empty-string filter. The internal
-ingest endpoint wraps its request body in `http.MaxBytesReader` (1 MiB -
-far more than a single `store.Entry`'s JSON needs) and returns `413` if a
-caller ever sends an oversized body, rather than reading an unbounded
-amount into memory.
+ingest endpoint accepts either one JSON entry or a JSON array of up to
+`store.MaxIngestBatch` (1000) entries. A batch is applied with one
+`store.PutAll`, which means a single lock acquisition and, with a WAL, a
+single fsync (group commit). The body is wrapped in `http.MaxBytesReader`
+(4 MiB), and the endpoint returns `413` for an oversized body or batch
+rather than reading an unbounded amount into memory.
+
+Public endpoints can require an `X-API-Key`, an **OAuth 2.0 / OIDC JWT
+bearer token** (`--oidc-issuer`/`--oidc-audience`, validated by the
+stdlib-only `internal/oidc`), or either one. Graceful shutdown fails
+`/healthz` first, keeps serving through `--drain-delay`, drains in-flight
+requests (`--shutdown-timeout`), and only then closes the WAL. All of this
+is covered in docs/DESIGN_ANALYSIS.md sections 2 and 4.
 
 The public endpoints are documented with
 [swaggo/swag](https://github.com/swaggo/swag) annotations written directly
@@ -287,9 +324,11 @@ separate `/livez` endpoint, reporting unhealthy only once
 `DefaultLivenessWindow` (30s) passes with no beat at all - which only
 happens on an actual hang, not a graceful retry. `cmd/api` gets its own
 `/livez` (in `internal/apiserver`, not `internal/healthz`) that calls
-`ListGPUs` with a bounded timeout, specifically because its `/healthz` is
-an unconditional `200` that never touches the store and so can't observe
-a wedged lock. Every component's `livenessProbe` points at `/livez`, its
+`ListGPUs` with a bounded timeout, specifically because its `/healthz`
+never touches the store and so can't observe a wedged lock. (Its
+`/healthz` is `200` except during a graceful shutdown's drain window,
+when it deliberately returns `503 draining` so the pod leaves the
+Service's endpoints before its listener closes.) Every component's `livenessProbe` points at `/livez`, its
 `readinessProbe` at `/healthz` - deliberately different endpoints
 everywhere, not the same one twice.
 
@@ -428,8 +467,11 @@ everywhere, not the same one twice.
   landed last, since there's no vector clock or write-time tiebreaker to
   distinguish "retry of the same observation" from "a newer observation
   that happens to share a timestamp".
-- A collector's `Nack`-triggered redelivery of a message whose write to
-  the API failed has no backoff: if the API is down for a sustained
+- ~~A collector's `Nack`-triggered redelivery had no backoff~~. Fixed: the
+  collector now backs off exponentially (100 ms → 5 s) after a failed store
+  write (`TestPartitionConsumerBacksOffAndRedeliversOnWriteFailure`). The
+  original note follows for the record. A collector's `Nack`-triggered
+  redelivery of a message whose write to the API failed had no backoff: if the API is down for a sustained
   period, the collector retries as fast as the broker will redeliver,
   observed live at ~57k redelivery attempts in under 10 seconds against a
   deliberately-killed API (`docs/TEST_REPORT.md`). This is distinct from
@@ -440,6 +482,13 @@ everywhere, not the same one twice.
   this can spin, and it resolves itself the moment the API comes back,
   but it would still be worth a capped backoff if this were hardened
   further.
+- The broker has no in-flight (visibility-timeout) tracking: a message
+  counts as delivered when fetched, and is redelivered only if
+  explicitly Nacked. Graceful shutdown is covered (collectors finish and
+  ack their in-flight batch; the broker drains its buffers), but a
+  collector that *crashes* mid-batch loses that batch. docs/DESIGN_ANALYSIS.md
+  section 7 sketches the lease/visibility-timeout design that would close
+  this. It becomes more important with dynamic consumer groups.
 - Per-GPU retention is bounded (`--max-samples-per-gpu`, default 10000):
   queries and summaries only ever see the most recent window of samples
   for a given GPU, not its full lifetime history, once that cap is
@@ -498,8 +547,11 @@ of a code change:
   internal ingest endpoint - that's a cluster-internal trust boundary,
   better enforced with a `NetworkPolicy` restricting who can reach it
   than by distributing the same key to every collector too (not
-  implemented here; this repo has no `NetworkPolicy` object yet).
+  implemented in that pass; there is now an opt-in `networkPolicy.enabled`,
+  see "Observability, shutdown, security & scale pass" below).
 - **TLS: recommended at the ingress/mesh layer, not implemented in-app.**
+  (Since then, the opt-in Envoy sidecar, `api.envoy.tls`, terminates TLS
+  or mTLS in the api pod without touching the app; see below.)
   Terminating TLS inside `cmd/api` would mean this repo owning
   certificate issuance, rotation and Secret-mounting - solved better and
   more conventionally by an Ingress controller (`cert-manager` +
@@ -518,6 +570,67 @@ of a code change:
   `helm upgrade --set replicaCount=N` scaling model this chart uses
   today) - out of scope here; adding an HPA object that doesn't actually
   work would be worse than not having one.
+
+### Observability, shutdown, security & scale pass
+
+A further pass covered seven areas.
+**[docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) has the full analysis
+and every measured number**; in summary:
+
+- **Logging.** `--log-level=debug|info|warn|error` on every binary (chart
+  `pipeline.logLevel`), with one level policy (`internal/logging`):
+  - INFO is lifecycle events plus time-based progress summaries with
+    rates (`--progress-interval`).
+  - DEBUG is per-row, per-message and per-ingest-request detail.
+  - Internal ingest and probe requests no longer log at INFO; previously
+    the API logged one line per telemetry row.
+  - The broker also serves Prometheus `/metrics`, with queue depth per
+    partition.
+- **Graceful shutdown.** Real bugs fixed (the full list of seven findings
+  is in the doc), including:
+  - `cmd/api` exited before `Shutdown`/WAL close finished.
+  - A collector could lose a message the broker had already dequeued for
+    a cancelled fetch.
+  - The broker dropped its buffers on every restart; it now drains.
+  - A deleted or evicted api pod's replacement could replay and compact
+    the WAL while the old pod was still writing, losing those writes. A
+    `flock` on the WAL now enforces a single writer.
+
+  Grace periods are now set in the chart and validated against the drain
+  and shutdown timeouts at render time.
+- **Security.**
+  - A restricted Pod Security Standard by default on every pod:
+    non-root, `readOnlyRootFilesystem`, all capabilities dropped,
+    `seccompProfile: RuntimeDefault`.
+  - Opt-in OAuth 2.0 / OIDC bearer tokens (`api.oidc.*`): JWKS discovery
+    and rotation; `iss`/`aud`/`exp`/`nbf`/scope checks; asymmetric
+    algorithms only.
+  - Opt-in NetworkPolicies (`networkPolicy.enabled`) fencing the broker
+    and the unauthenticated ingest endpoint.
+- **Envoy sidecar** (`api.envoy.enabled`): TLS or mTLS, timeouts, retries,
+  JSON access logs, and a hard 403 on `/internal/*` at the edge.
+- **Blue/green** (`blueGreen.slot` plus a `blueGreen.routerOnly` release):
+  two independent slot releases and a router Service, cut over atomically
+  with one `helm upgrade`, without sharing a WAL or shard indices.
+- **gRPC vs `net/rpc` vs REST.** The per-call round trip was the
+  bottleneck, not the encoding, so batching captured about 98% of the
+  available gain without changing transports. gRPC is recommended first
+  for a streaming broker consume path, not as a blanket rewrite.
+- **Scale.**
+  - `make bench` runs per-layer benchmarks; `make loadtest` (`cmd/loadgen`)
+    runs the real broker, collector loop and API end to end.
+  - Batching took end-to-end throughput from about 6.3k to about 650k
+    msgs/s on one machine. A 2 GB run (12.95M rows) sustained 654k msgs/s
+    with bounded memory.
+  - With the WAL: 213 → 72k msgs/s.
+  - The analysis covers what "nanoseconds" really applies to (atomics:
+    4 ns; an RPC: 100 µs; an fsync: 4 ms), sizing formulas, and what
+    1M/s and 10M/s would actually require.
+- **Dynamic scaling and FIFO.** Why static shards can't be driven by an
+  HPA, and the design for queue-depth autoscaling (consumer groups and
+  leases, using the new `/metrics`). Why per-GPU ordering, not strict
+  FIFO, is the right guarantee, and where Nack reordering is absorbed by
+  the time-sorted store.
 
 ### Pushing images to a registry / Artifactory
 
@@ -568,8 +681,13 @@ cmd/api/          entrypoint: REST API gateway (swag-annotated)
 internal/mq/      the custom message queue (library + net/rpc transport)
 internal/telemetry/ CSV row model, loader, sharding, streaming loop
 internal/store/   typed telemetry entry, in-memory store, HTTP writer
-internal/apiserver/ HTTP handlers, swag annotations, logging middleware
+internal/apiserver/ HTTP handlers, swag annotations, logging middleware, auth
+internal/collector/ the collector's batched consume loop (shared with cmd/loadgen)
 internal/healthz/ opt-in /healthz endpoint for the streamer/collector/broker
+internal/logging/ --log-level parsing, JSON slog setup, periodic progress logs
+internal/oidc/    stdlib-only OAuth2/OIDC JWT bearer-token verifier (JWKS)
+cmd/loadgen/      end-to-end load generator / benchmark harness
+docs/             test reports and docs/DESIGN_ANALYSIS.md
 api/              generated OpenAPI spec (swagger.json / swagger.yaml)
 data/             sample DCGM CSVs used by the streamer
 deployments/docker/ one Dockerfile per binary + a docker-compose.yml for local use
@@ -582,30 +700,39 @@ deployments/helm/gpu-telemetry/ Helm chart for the whole stack
 go mod tidy          # stdlib only - no external modules, this is a no-op
 make build            # -> bin/streamer, bin/collector, bin/api
 make test             # go test -race -cover ./... + a total coverage line
+make bench            # per-layer micro-benchmarks (see docs/DESIGN_ANALYSIS.md)
+make loadtest         # end-to-end load test; e.g. make loadtest LOADGEN_ARGS="--bytes=2GB"
 make openapi          # (re)generate api/swagger.json and api/swagger.yaml via swag
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (138
-tests, zero race warnings as of this pass). Current per-package coverage:
+`make test` runs every package's unit tests with the race detector (173
+top-level tests, zero race warnings as of this pass). Current per-package
+coverage:
 
 | Package | Coverage |
 |---|---|
-| `internal/healthz` | 94.7% |
-| `internal/telemetry` | 90.0% |
-| `internal/store` | 89.8% |
-| `internal/apiserver` | 86.9% |
-| `internal/mq` | 85.5% |
-| `cmd/api` | 50.9% |
-| `cmd/collector` | 31.7% |
-| `cmd/streamer` | 18.5% |
-| **total** | **72.5%** |
+| `internal/healthz` | 95.1% |
+| `internal/telemetry` | 91.8% |
+| `internal/apiserver` | 91.4% |
+| `internal/logging` | 87.9% |
+| `internal/store` | 87.6% |
+| `internal/mq` | 87.0% |
+| `internal/oidc` | 86.1% |
+| `internal/collector` | 84.0% |
+| `cmd/loadgen` | 57.8% |
+| `cmd/api` | 50.0% |
+| `cmd/collector` | 26.7% |
+| `cmd/streamer` | 15.2% |
+| **total** | **73.6%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
 of its testable seams (`cmd/api`'s `buildServer`, `cmd/collector`/
 `cmd/streamer`'s `validateShardCount`/`validateRole` flag validators and
-`dialBrokerWithRetry`, and `cmd/collector`'s `consumePartition`), plus
+`dialBrokerWithRetry`, `cmd/api`'s graceful-shutdown `serve`, and
+`cmd/collector`'s `/metrics` formatter; the consume loop itself moved to
+`internal/collector`), plus
 `internal/mq`'s `IsConnectionLost`, but `main()` itself - which binds real
 sockets, dials a real broker, and blocks on OS signals - is intentionally
 left to the live smoke test below rather than mocked out. Total coverage
@@ -675,6 +802,13 @@ curl -H "X-API-Key: <key>" http://localhost:8080/api/v1/gpus
 
 # With --health-addr set on the broker/collector (--role=broker shown):
 curl http://localhost:9190/stats    # per-partition queue depth/delivered/acked/nacked/dropped
+curl http://localhost:9190/metrics  # the same, in Prometheus text format
+
+# Per-message diagnostics on any binary (default is info):
+./bin/collector --role=collector --log-level=debug ...
+
+# End-to-end load test (self-contained: starts its own broker/collectors/api):
+go run ./cmd/loadgen --messages=1000000          # or --bytes=2GB, --rate=100000 --duration=30s, --wal
 ```
 
 Or with Docker Compose (builds all three images and wires one broker, two

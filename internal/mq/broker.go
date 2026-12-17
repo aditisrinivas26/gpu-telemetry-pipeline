@@ -1,7 +1,10 @@
 package mq
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // Broker owns a set of named topics. It is the root object of the in-memory
@@ -16,9 +19,10 @@ import (
 // producer/consumer goroutines supplied by callers, which unblock as soon as
 // Close fires the shared "closed" signal.
 type Broker struct {
-	mu     sync.RWMutex
-	topics map[string]*Topic
-	closed bool
+	mu       sync.RWMutex
+	topics   map[string]*Topic
+	closed   bool
+	draining atomic.Bool
 }
 
 // NewBroker returns an empty, ready-to-use Broker.
@@ -98,6 +102,59 @@ func (b *Broker) Topics() []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// StartDraining puts the broker into drain mode, the first half of a
+// graceful shutdown: BrokerService's Publish/PublishBatch reject new
+// messages with ErrDraining from now on, while Fetch/Ack/Nack keep working
+// so collectors can empty what is already buffered. In-process
+// Topic.Publish callers are not affected (they share the process and are
+// shut down by Close). Idempotent.
+func (b *Broker) StartDraining() { b.draining.Store(true) }
+
+// Draining reports whether StartDraining has been called.
+func (b *Broker) Draining() bool { return b.draining.Load() }
+
+// Buffered returns the total number of undelivered messages across every
+// partition of every topic - the broker-wide queue depth.
+func (b *Broker) Buffered() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	n := 0
+	for _, t := range b.topics {
+		for _, p := range t.partitions {
+			n += len(p.ch)
+		}
+	}
+	return n
+}
+
+// WaitDrained polls every poll interval until no partition holds an
+// undelivered message, returning nil, or until ctx is done, returning
+// ctx.Err() (the caller then closes anyway: a drain timeout is a bound on
+// shutdown time, not a reason to hang). Call StartDraining first, or
+// producers can keep the buffers from ever emptying.
+//
+// "Drained" means delivered to a consumer, not acked: this queue has no
+// in-flight tracking, so a message fetched but not yet acked when the
+// broker exits is the consumer's responsibility (cmd/collector finishes
+// and acks its in-flight batch on shutdown rather than abandoning it).
+func (b *Broker) WaitDrained(ctx context.Context, poll time.Duration) error {
+	if poll <= 0 {
+		poll = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		if b.Buffered() == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // Close shuts down every topic, unblocking any in-flight Publish/Next calls

@@ -26,6 +26,9 @@ import (
 // cannot distinguish from "working correctly but currently unavailable".
 const DefaultLivenessWindow = 30 * time.Second
 
+// closeTimeout bounds how long Close waits for in-flight probe requests.
+const closeTimeout = 2 * time.Second
+
 // Server is a background /healthz + /livez listener. The zero value is not
 // usable; construct one with Start. A nil *Server is valid for
 // SetReady/Beat/Close (all are no-ops), so callers can do:
@@ -76,7 +79,7 @@ func Start(addr string) (*Server, error) {
 	s.lastBeat.Store(time.Now().UnixNano()) // alive from the moment it starts
 	s.mux.HandleFunc("GET /healthz", s.handleReady)
 	s.mux.HandleFunc("GET /livez", s.handleLive)
-	s.httpSrv = &http.Server{Handler: s.mux}
+	s.httpSrv = &http.Server{Handler: s.mux, ReadHeaderTimeout: 5 * time.Second}
 
 	go func() {
 		defer close(s.done)
@@ -191,7 +194,14 @@ func (s *Server) Close() error {
 	if s.stopSelfBeat != nil {
 		close(s.stopSelfBeat)
 	}
-	err := s.httpSrv.Shutdown(context.Background())
+	// Bounded: a probe (or /stats scraper) connection stuck mid-request
+	// must not be able to hang process exit past the pod's grace period.
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	err := s.httpSrv.Shutdown(ctx)
+	if err != nil {
+		_ = s.httpSrv.Close()
+	}
 	<-s.done
 	s.wg.Wait()
 	return err

@@ -16,17 +16,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"gputelemetry/internal/apiserver"
+	"gputelemetry/internal/logging"
+	"gputelemetry/internal/oidc"
 	"gputelemetry/internal/store"
 )
 
@@ -61,7 +67,9 @@ func (f closerFunc) Close() error { return f() }
 // so the WAL file handle is flushed and released (and, if
 // walCompactInterval > 0, the compaction goroutine is stopped and joined
 // first); it's a no-op when walPath is empty.
-func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string, walCompactInterval time.Duration) (*http.Server, io.Closer, error) {
+//
+// opts are passed through to apiserver.New (readiness hook, bearer auth).
+func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string, walCompactInterval time.Duration, opts ...apiserver.Option) (*http.Server, io.Closer, error) {
 	var st interface {
 		store.Reader
 		store.Writer
@@ -107,7 +115,7 @@ func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string
 		}
 	}
 
-	handler := apiserver.New(st, st, apiKey)
+	handler := apiserver.New(st, st, apiKey, opts...)
 	return &http.Server{
 		Addr:              listenAddr,
 		Handler:           handler,
@@ -118,45 +126,128 @@ func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string
 	}, closer, nil
 }
 
+// serve runs srv on ln until ctx is done, then shuts down gracefully, in
+// the order Kubernetes needs:
+//
+//  1. setDraining(): /healthz starts failing, so the endpoints controller
+//     removes this pod from the Service - while it keeps serving.
+//  2. Wait drainDelay: endpoint removal propagates to kube-proxy/ingress/
+//     Envoy asynchronously; without this pause, requests already routed
+//     here would hit a closed listener (connection refused) during that
+//     window. Must be shorter than terminationGracePeriodSeconds.
+//  3. srv.Shutdown: stop accepting, wait (up to shutdownTimeout) for
+//     in-flight requests - including collector ingest POSTs - to finish.
+//  4. closer.Close(): only now, with no request able to Put, stop the
+//     compaction goroutine and fsync+close the WAL.
+//
+// It returns only after all four steps. The previous main() returned as
+// soon as ListenAndServe returned http.ErrServerClosed - which happens the
+// moment Shutdown *starts* - so the process could exit while in-flight
+// requests were still draining and before the WAL was ever closed.
+func serve(ctx context.Context, srv *http.Server, ln net.Listener, closer io.Closer, setDraining func(), drainDelay, shutdownTimeout time.Duration) error {
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+
+	select {
+	case err := <-errc:
+		// Serve failed on its own (not via Shutdown): still release the store.
+		return errors.Join(err, closer.Close())
+	case <-ctx.Done():
+	}
+
+	slog.Info("shutting down", "drain_delay", drainDelay, "shutdown_timeout", shutdownTimeout)
+	if setDraining != nil {
+		setDraining()
+	}
+	if drainDelay > 0 {
+		time.Sleep(drainDelay)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		// Slow clients outlived the timeout: not a failure of this
+		// process, so it's logged rather than turned into a non-zero exit.
+		slog.Warn("graceful shutdown timed out; closing remaining connections", "err", err)
+		_ = srv.Close()
+	}
+	var serveErr error
+	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		serveErr = err
+	}
+	if err := closer.Close(); err != nil {
+		return errors.Join(serveErr, fmt.Errorf("store close: %w", err))
+	}
+	slog.Info("shutdown complete")
+	return serveErr
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func main() {
 	listenAddr := flag.String("addr", ":8080", "address the API server listens on")
 	maxSamplesPerGPU := flag.Int("max-samples-per-gpu", store.DefaultMaxSamplesPerGPU, "cap on retained samples per GPU; oldest are evicted beyond this (<=0 means unbounded)")
 	walPath := flag.String("wal-path", "", "if set, durably persist every ingested entry to this file and replay it on startup, so telemetry survives a restart (requires a writable, persistent path, e.g. a mounted PVC - see deployments/helm)")
 	walCompactInterval := flag.Duration("wal-compact-interval", 0, "if --wal-path is set and this is > 0, additionally rewrite the WAL down to its currently-retained entries on this interval (on top of the one-time compaction already done after replay), bounding its growth for a process that runs a long time between restarts; <= 0 (the default) means only that one-time compaction happens")
 	apiKey := flag.String("api-key", "", "if set, require a matching X-API-Key header on the public query endpoints (not the internal ingest endpoint - see deployments/helm's api.auth)")
+	logLevel := flag.String("log-level", "info", logging.FlagUsage)
+	drainDelay := flag.Duration("drain-delay", 0, "on SIGTERM, fail /healthz and keep serving for this long before closing the listener, so Kubernetes can remove the pod from Service endpoints first (the chart sets 5s; 0 for local runs)")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 10*time.Second, "max time to wait for in-flight requests after the drain delay before forcing connections closed")
+	oidcIssuer := flag.String("oidc-issuer", "", "if set, accept OAuth2/OIDC JWT bearer tokens from this issuer (exact iss claim) on the public query endpoints; keys come from its discovery document unless --oidc-jwks-url is set")
+	oidcAudience := flag.String("oidc-audience", "", "required aud claim for bearer tokens (required with --oidc-issuer)")
+	oidcJWKSURL := flag.String("oidc-jwks-url", "", "explicit JWKS URL, skipping OIDC discovery")
+	oidcScopes := flag.String("oidc-required-scopes", "", "comma-separated scopes every bearer token must carry (scope or scp claim), e.g. telemetry:read")
 	flag.Parse()
 
-	// A JSON handler, not the default text one: structured fields are
-	// what make logs queryable at real scale (by the exact field that
-	// matters) rather than grepped by substring, which is all a plain
-	// log.Printf message supports.
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	if _, err := logging.Setup(*logLevel); err != nil {
+		slog.Error("invalid --log-level", "err", err)
+		os.Exit(1)
+	}
 
-	srv, closer, err := buildServer(*listenAddr, *maxSamplesPerGPU, *walPath, *apiKey, *walCompactInterval)
+	var draining atomic.Bool
+	opts := []apiserver.Option{apiserver.WithReadiness(func() bool { return !draining.Load() })}
+	if *oidcIssuer != "" {
+		v, err := oidc.New(oidc.Config{
+			Issuer:         *oidcIssuer,
+			Audience:       *oidcAudience,
+			JWKSURL:        *oidcJWKSURL,
+			RequiredScopes: splitList(*oidcScopes),
+		})
+		if err != nil {
+			slog.Error("invalid OIDC configuration", "err", err)
+			os.Exit(1)
+		}
+		opts = append(opts, apiserver.WithBearerAuth(v))
+	}
+
+	srv, closer, err := buildServer(*listenAddr, *maxSamplesPerGPU, *walPath, *apiKey, *walCompactInterval, opts...)
 	if err != nil {
 		slog.Error("build server failed", "err", err)
+		os.Exit(1)
+	}
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		_ = closer.Close()
+		slog.Error("listen failed", "addr", *listenAddr, "err", err)
 		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go func() { <-ctx.Done(); stop() }() // a second signal now kills immediately
 
-	go func() {
-		<-ctx.Done()
-		slog.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			slog.Warn("shutdown failed", "err", err)
-		}
-		if err := closer.Close(); err != nil {
-			slog.Warn("store close failed", "err", err)
-		}
-	}()
-
-	slog.Info("listening", "addr", *listenAddr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		slog.Error("serve failed", "err", err)
+	slog.Info("listening", "addr", ln.Addr().String(), "wal_path", *walPath,
+		"api_key_auth", *apiKey != "", "oidc_issuer", *oidcIssuer, "max_samples_per_gpu", *maxSamplesPerGPU)
+	if err := serve(ctx, srv, ln, closer, func() { draining.Store(true) }, *drainDelay, *shutdownTimeout); err != nil {
+		slog.Error("server exited with error", "err", err)
 		os.Exit(1)
 	}
 }

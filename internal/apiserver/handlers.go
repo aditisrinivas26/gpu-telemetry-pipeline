@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,10 @@ import (
 
 // maxIngestBodyBytes bounds the size of a single POST /internal/v1/telemetry
 // body. A single telemetry.Row-derived store.Entry serializes to a few
-// hundred bytes at most; 1 MiB is generous headroom while still making the
+// hundred bytes at most, so a full store.MaxIngestBatch (1000) batch is
+// well under 1 MiB; 4 MiB is generous headroom while still making the
 // endpoint immune to an oversized/pathological request body.
-const maxIngestBodyBytes = 1 << 20
+const maxIngestBodyBytes = 4 << 20
 
 // ErrorResponse is the JSON body returned for every non-2xx response.
 type ErrorResponse struct {
@@ -142,14 +144,25 @@ func (s *server) getFleetSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
-// ingest is called by cmd/collector instances to persist a parsed entry.
-// It is not part of the documented public API (see Routes) and
+// ingest is called by cmd/collector instances to persist parsed entries:
+// either one JSON object (one store.Entry, the original contract) or a JSON
+// array of up to store.MaxIngestBatch entries (store.HTTPWriter.PutBatch),
+// applied with one store.PutAll call - one fsync for the whole batch when
+// the store is WAL-backed. It is not part of the documented public API and
 // deliberately carries no swag annotations so swag init excludes it.
 func (s *server) ingest(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBodyBytes)
-
-	var e store.Entry
-	if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+	// Pre-size from Content-Length (bounded by the limit) so a batch body
+	// is read into one allocation instead of io.ReadAll's repeated
+	// doubling - io.ReadAll was 13% of all bytes allocated under
+	// cmd/loadgen. Falls back to growing for chunked requests.
+	var buf bytes.Buffer
+	if n := r.ContentLength; n > 0 && n <= maxIngestBodyBytes {
+		buf.Grow(int(n) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(r.Body)
+	body := buf.Bytes()
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, err)
@@ -158,10 +171,32 @@ func (s *server) ingest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.writer.Put(r.Context(), e); err != nil {
+
+	var entries []store.Entry
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if len(entries) > store.MaxIngestBatch {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("batch of %d entries exceeds the limit of %d", len(entries), store.MaxIngestBatch))
+			return
+		}
+	} else {
+		var e store.Entry
+		if err := json.Unmarshal(trimmed, &e); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		entries = []store.Entry{e}
+	}
+
+	if err := store.PutAll(r.Context(), s.writer, entries); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	slog.Debug("ingested", "entries", len(entries))
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -174,6 +209,15 @@ func (s *server) ingest(w http.ResponseWriter, r *http.Request) {
 //	@Success		200	{string}	string	"ok"
 //	@Router			/healthz [get]
 func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
+	if s.ready != nil && !s.ready() {
+		// Draining for shutdown (see cmd/api --drain-delay): failing
+		// readiness first takes this pod out of the Service's endpoints
+		// while it is still fully able to serve the requests already
+		// routed to it.
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("draining"))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }

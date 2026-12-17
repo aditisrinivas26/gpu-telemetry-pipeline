@@ -1,0 +1,98 @@
+{{- if and .Values.networkPolicy.enabled (not .Values.blueGreen.routerOnly) }}
+{{- $sel := include "gpu-telemetry.selectorLabels" . }}
+# Ingress-only policies (see values.yaml networkPolicy). Every pod selector
+# includes app.kubernetes.io/instance, so in a blue/green setup each slot's
+# policies only ever admit that slot's own pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  podSelector:
+    matchLabels:
+      {{- $sel | nindent 6 }}
+      app.kubernetes.io/component: broker
+  policyTypes: [Ingress]
+  ingress:
+    # The MQ port: only this release's producers and consumers.
+    - ports:
+        - port: mq
+      from:
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: streamer
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: collector
+    # Probes, /stats and /metrics (read-only).
+    - ports:
+        - port: health
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-api
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      {{- $sel | nindent 6 }}
+      app.kubernetes.io/component: api
+  policyTypes: [Ingress]
+  ingress:
+    # The app port also serves the unauthenticated internal ingest
+    # endpoint, so collectors are always allowed on it...
+    - ports:
+        - port: http
+      from:
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: collector
+        {{- if not .Values.api.envoy.enabled }}
+        # ...and, without Envoy in front, so are the public API's clients.
+        {{- if .Values.networkPolicy.apiClients }}
+        {{- toYaml .Values.networkPolicy.apiClients | nindent 8 }}
+        {{- else }}
+        - podSelector: {}
+        {{- end }}
+        {{- end }}
+    {{- if .Values.api.envoy.enabled }}
+    # With Envoy, public clients use the edge port only (which refuses
+    # /internal/*); the app port stays collector-only.
+    - ports:
+        - port: edge
+      {{- if .Values.networkPolicy.apiClients }}
+      from:
+        {{- toYaml .Values.networkPolicy.apiClients | nindent 8 }}
+      {{- end }}
+    {{- end }}
+---
+# Streamers and collectors serve only probes on their health port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-workers
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/instance
+        operator: In
+        values: [{{ .Release.Name | quote }}]
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [streamer, collector]
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: health
+{{- end }}

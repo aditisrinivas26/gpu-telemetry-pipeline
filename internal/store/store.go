@@ -30,6 +30,34 @@ type Writer interface {
 	Put(ctx context.Context, e Entry) error
 }
 
+// BatchWriter is implemented by Writers that can persist several entries
+// more cheaply together than one at a time: one HTTP request instead of N
+// (HTTPWriter), one fsync instead of N (PersistentStore). Callers holding a
+// plain Writer should use PutAll, which uses PutBatch when available.
+//
+// PutBatch is all-or-nothing from the caller's point of view: on error the
+// caller must assume none of the batch was stored and retry all of it,
+// which is safe because Put/PutBatch are idempotent per (uuid,
+// metric_name, timestamp) - see MemoryStore.Put.
+type BatchWriter interface {
+	Writer
+	PutBatch(ctx context.Context, entries []Entry) error
+}
+
+// PutAll writes entries through w, as one PutBatch call if w supports it
+// and as sequential Puts otherwise (stopping at the first error).
+func PutAll(ctx context.Context, w Writer, entries []Entry) error {
+	if bw, ok := w.(BatchWriter); ok {
+		return bw.PutBatch(ctx, entries)
+	}
+	for _, e := range entries {
+		if err := w.Put(ctx, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ListFilter narrows ListGPUs to GPUs matching every non-empty field. An
 // empty filter (the zero value) matches every GPU, preserving the original
 // unfiltered behavior.
@@ -129,12 +157,36 @@ func NewMemoryStore(opts ...Option) *MemoryStore {
 // decremented by eviction).
 func (s *MemoryStore) Put(ctx context.Context, e Entry) error {
 	if e.UUID == "" {
-		return errors.New("store: entry missing uuid")
+		return errMissingUUID
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.putLocked(e)
+	return nil
+}
 
+var errMissingUUID = errors.New("store: entry missing uuid")
+
+// PutBatch applies every entry under a single lock acquisition, so a batch
+// costs one lock round trip instead of len(entries). Entries are validated
+// first: if any lacks a UUID nothing is applied and an error is returned.
+func (s *MemoryStore) PutBatch(ctx context.Context, entries []Entry) error {
+	for _, e := range entries {
+		if e.UUID == "" {
+			return errMissingUUID
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		s.putLocked(e)
+	}
+	return nil
+}
+
+// putLocked is Put's body; the caller holds s.mu and has validated e.UUID.
+func (s *MemoryStore) putLocked(e Entry) {
 	rec, ok := s.gpus[e.UUID]
 	if !ok {
 		rec = &gpuRecord{meta: GPU{
@@ -168,7 +220,7 @@ func (s *MemoryStore) Put(ctx context.Context, e Entry) error {
 	for i := lo; i < hi; i++ {
 		if rec.entries[i].MetricName == e.MetricName {
 			rec.entries[i] = e
-			return nil
+			return
 		}
 	}
 
@@ -182,8 +234,6 @@ func (s *MemoryStore) Put(ctx context.Context, e Entry) error {
 		evict := len(rec.entries) - s.maxSamples
 		rec.entries = rec.entries[evict:]
 	}
-
-	return nil
 }
 
 // AllEntries returns every entry currently retained across every GPU -

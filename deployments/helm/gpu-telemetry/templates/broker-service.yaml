@@ -1,3 +1,4 @@
+{{- if not .Values.blueGreen.routerOnly }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -14,3 +15,4 @@ spec:
     - name: mq
       port: {{ .Values.broker.listenPort }}
       targetPort: mq
+{{- end }}

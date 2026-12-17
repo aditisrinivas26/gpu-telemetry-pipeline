@@ -1,0 +1,32 @@
+{{- if .Values.blueGreen.routerOnly }}
+# Blue/green router: a stable Service whose selector picks the api pods of
+# whichever slot is active. It deliberately omits app.kubernetes.io/instance
+# from the selector (that label differs per slot release) and selects by
+# app.kubernetes.io/slot instead. Cutover is one `helm upgrade` of this
+# router release changing activeSlot - kube-proxy swaps the endpoints;
+# connections already open to the old slot finish normally.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.blueGreen.router.name }}
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+  annotations:
+    gpu-telemetry/active-slot: {{ .Values.blueGreen.router.activeSlot }}
+spec:
+  type: {{ .Values.api.service.type }}
+  selector:
+    app.kubernetes.io/name: {{ include "gpu-telemetry.name" . }}
+    app.kubernetes.io/component: api
+    app.kubernetes.io/slot: {{ .Values.blueGreen.router.activeSlot }}
+  ports:
+    - name: http
+      port: {{ .Values.api.port }}
+      targetPort: http
+    {{- if .Values.api.envoy.enabled }}
+    - name: edge
+      port: {{ .Values.api.envoy.port }}
+      targetPort: edge
+    {{- end }}
+{{- end }}

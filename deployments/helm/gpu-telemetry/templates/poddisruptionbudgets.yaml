@@ -14,6 +14,7 @@
 # that one pod to be drained, while still preventing two unrelated
 # voluntary disruptions from compounding and taking out more than one
 # shard/replica of a kind at the same moment.
+{{- if not .Values.blueGreen.routerOnly }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -69,3 +70,4 @@ spec:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: collector
+{{- end }}

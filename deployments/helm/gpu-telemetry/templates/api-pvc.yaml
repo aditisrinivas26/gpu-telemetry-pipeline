@@ -1,4 +1,4 @@
-{{- if .Values.api.persistence.enabled }}
+{{- if and .Values.api.persistence.enabled (not .Values.blueGreen.routerOnly) }}
 # ReadWriteOnce, not ReadWriteMany: the WAL is a single append-only file
 # with no concurrent-writer protocol of its own (see internal/store/
 # wal.go), which is exactly why api.replicaCount must stay at 1 - this
@@ -31,6 +31,10 @@ spec:
     - ReadWriteOnce
   {{- if .Values.api.persistence.storageClassName }}
   storageClassName: {{ .Values.api.persistence.storageClassName }}
+  {{- end }}
+  {{- with .Values.api.persistence.dataSource }}
+  dataSource:
+    {{- toYaml . | nindent 4 }}
   {{- end }}
   resources:
     requests:

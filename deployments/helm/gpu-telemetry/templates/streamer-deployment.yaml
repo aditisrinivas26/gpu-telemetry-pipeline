@@ -11,6 +11,7 @@ dependency on any particular Kubernetes version's downward-API surface.
 {{- $fullname := include "gpu-telemetry.fullname" . }}
 {{- $cfgName := printf "%s-config" $fullname }}
 {{- $brokerSvc := printf "%s-broker" $fullname }}
+{{- if not .Values.blueGreen.routerOnly }}
 {{- range $i := until (int .Values.streamer.replicaCount) }}
 ---
 apiVersion: apps/v1
@@ -36,7 +37,11 @@ spec:
         {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: streamer
         app.kubernetes.io/shard: "{{ $i }}"
+        {{- include "gpu-telemetry.slotLabel" $ | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ $.Values.streamer.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "gpu-telemetry.podSecurityContext" (dict "root" $ "fsGroup" false) | nindent 8 }}
       containers:
         - name: streamer
           image: "{{ include "gpu-telemetry.image" (dict "image" $.Values.streamer.image "global" $.Values.global) }}"
@@ -54,6 +59,10 @@ spec:
             - --shard-count={{ $.Values.streamer.replicaCount }}
             - --streamer-id={{ $fullname }}-streamer-{{ $i }}
             - --health-addr=:{{ $.Values.streamer.healthPort }}
+            - --log-level=$(LOG_LEVEL)
+            - --progress-interval=$(PROGRESS_INTERVAL)
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           ports:
             - name: health
               containerPort: {{ $.Values.streamer.healthPort }}
@@ -79,4 +88,5 @@ spec:
             initialDelaySeconds: 5
           resources:
             {{- toYaml $.Values.streamer.resources | nindent 12 }}
+{{- end }}
 {{- end }}

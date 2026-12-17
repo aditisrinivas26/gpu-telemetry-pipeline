@@ -12,10 +12,12 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"gputelemetry/internal/healthz"
+	"gputelemetry/internal/logging"
 	"gputelemetry/internal/mq"
 	"gputelemetry/internal/telemetry"
 )
@@ -83,14 +85,15 @@ func main() {
 		streamerID = flag.String("streamer-id", "", "identifier for this streamer instance (defaults to hostname)")
 		healthAddr = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
 		loop       = flag.Bool("loop", true, "wrap back to the start of the CSV once the end is reached, simulating an unending stream; false makes one pass over the shard's rows and exits")
+		logLevel   = flag.String("log-level", "info", logging.FlagUsage)
+		progress   = flag.Duration("progress-interval", 30*time.Second, "log an INFO progress summary (published count and rate) this often (0 disables)")
 	)
 	flag.Parse()
 
-	// A JSON handler, not the default text one: structured fields
-	// (streamer_id, gpu_id, err, ...) are what make logs queryable at real
-	// scale (by the exact field that matters) rather than grepped by
-	// substring, which is all a plain log.Printf message supports.
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	if _, err := logging.Setup(*logLevel); err != nil {
+		slog.Error("invalid --log-level", "err", err)
+		os.Exit(1)
+	}
 
 	health, err := healthz.Start(*healthAddr)
 	if err != nil {
@@ -163,7 +166,18 @@ func main() {
 	// identically on every row with no backoff until the process was
 	// manually restarted (confirmed live: 283k log lines in 5s against a
 	// collector hitting the equivalent case - see docs/K8S_E2E_REPORT_2.md).
-	published := 0
+	var published, failed, drainDropped atomic.Int64
+	var lastPublished int64
+	prog := logging.StartProgress(log, *progress, "streamer progress", func(elapsed time.Duration) []any {
+		p := published.Load()
+		rate := logging.Rate(p-lastPublished, elapsed)
+		lastPublished = p
+		return []any{"published", p, "publish_failures", failed.Load(), "dropped_while_broker_draining", drainDropped.Load(), "rate_per_s", rate}
+	})
+	defer prog.Stop()
+	debug := log.Enabled(ctx, slog.LevelDebug)
+	var drainingLogged bool
+
 	for {
 		connLost := false
 		err = telemetry.Loop(ctx, rows, *interval, *loop, func(ctx context.Context, row telemetry.Row) error {
@@ -174,11 +188,30 @@ func main() {
 				return nil
 			}
 
+			// Hostname/GPUID is the partition key: every sample of one GPU
+			// lands on one partition, which is what makes per-GPU ordering
+			// hold end to end (see docs/DESIGN_ANALYSIS.md "FIFO ordering").
 			key := row.Hostname + "/" + row.GPUID
-			if _, _, pubErr := client.Publish(ctx, *topic, key, data); pubErr != nil {
+			partition, offset, pubErr := client.Publish(ctx, *topic, key, data)
+			if pubErr != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				if mq.IsDraining(pubErr) {
+					// The broker is shutting down gracefully and refusing
+					// new messages so collectors can empty it. This
+					// simulator drops the row (the CSV is replayed anyway)
+					// rather than buffering; the connection loss that
+					// follows when the broker exits triggers the normal
+					// reconnect below.
+					drainDropped.Add(1)
+					if !drainingLogged {
+						drainingLogged = true
+						log.Info("broker is draining for shutdown; dropping rows until it is back")
+					}
+					return nil
+				}
+				failed.Add(1)
 				log.Warn("publish failed", "err", pubErr)
 				if mq.IsConnectionLost(pubErr) {
 					connLost = true
@@ -186,9 +219,10 @@ func main() {
 				}
 				return nil
 			}
-			published++
-			if published%500 == 0 {
-				log.Info("published messages", "published", published)
+			drainingLogged = false
+			published.Add(1)
+			if debug {
+				log.Debug("published", "key", key, "metric", row.MetricName, "partition", partition, "offset", offset)
 			}
 			return nil
 		})
@@ -215,5 +249,5 @@ func main() {
 		log.Error("stream loop failed", "err", err)
 		os.Exit(1)
 	}
-	log.Info("shutting down", "published", published)
+	log.Info("shutting down", "published", published.Load())
 }

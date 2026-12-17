@@ -9,7 +9,7 @@ SWAG        := $(GOBIN)/swag
 
 BINARIES := streamer collector api
 
-.PHONY: all build test openapi docker-build clean
+.PHONY: all build test bench loadtest openapi docker-build clean
 
 all: build
 
@@ -27,6 +27,20 @@ test:
 	@echo
 	@echo "==> total coverage"
 	@go tool cover -func=coverage.out | tail -1
+
+## bench: per-layer micro-benchmarks (mq in-process/RPC single vs batched,
+## CSV encode/decode, store puts and WAL fsync single vs group-commit, api
+## ingest handler, HTTP writer over loopback). See docs/DESIGN_ANALYSIS.md.
+bench:
+	go test -run '^$$' -bench . -benchmem ./internal/...
+
+## loadtest: end-to-end pipeline load test (real broker, production
+## collector consume loop, real ingest handler) over loopback TCP; pass
+## LOADGEN_ARGS, e.g. make loadtest LOADGEN_ARGS="--bytes=2GB" or
+## LOADGEN_ARGS="--rate=100000 --duration=30s --wal". See cmd/loadgen.
+LOADGEN_ARGS ?= --messages=1000000
+loadtest:
+	go run ./cmd/loadgen $(LOADGEN_ARGS)
 
 ## openapi: regenerate api/swagger.json and api/swagger.yaml from the swag
 ## annotations on cmd/api's general info block and internal/apiserver's

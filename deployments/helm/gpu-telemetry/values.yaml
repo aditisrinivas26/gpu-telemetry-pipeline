@@ -16,6 +16,75 @@ pipeline:
   partitions: 10
   bufferSize: 256
   interval: 1s
+  # debug | info | warn | error, for every component. info logs lifecycle
+  # events, periodic progress summaries and public API requests; debug adds
+  # one line per published row / consumed message / ingest request, which
+  # at any real rate is far too much for production (see
+  # internal/logging's package doc for the full level policy).
+  logLevel: info
+  # How often each component logs an INFO progress/stats summary (counts
+  # and rates). Time-based on purpose: bounded log volume at any rate.
+  progressInterval: 30s
+
+# Pod- and container-level hardening applied to every component's pod
+# (broker, streamers, collectors, api). The images are distroless
+# "nonroot" (uid/gid 65532) with a single static binary and no shell, so
+# none of them needs root, extra capabilities, privilege escalation or a
+# writable root filesystem - the api's WAL lives on its PVC mount, which
+# stays writable. Running with these is what a "restricted" Pod Security
+# Standard namespace requires.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Opt-in NetworkPolicies (ingress only - egress is untouched, so the api
+# can still reach an OIDC issuer's JWKS endpoint). When enabled:
+#   - broker: its MQ port accepts only this release's streamer and
+#     collector pods.
+#   - api: the app port (which also serves the unauthenticated internal
+#     ingest endpoint) accepts only this release's collector pods plus
+#     the peers in apiClients; if api.envoy is enabled, external clients
+#     go through the Envoy port instead and apiClients applies there.
+#   - health/metrics ports stay open so kubelet probes and a Prometheus
+#     scrape keep working.
+# NetworkPolicy is enforced by the CNI plugin; on clusters whose CNI
+# doesn't implement it (e.g. minikube's default), these objects are
+# accepted but have no effect.
+networkPolicy:
+  enabled: false
+  # Extra `from` peers allowed to reach the public API, e.g.
+  #   - namespaceSelector:
+  #       matchLabels:
+  #         kubernetes.io/metadata.name: ingress-nginx
+  # Empty means: any pod in this release's namespace.
+  apiClients: []
+
+# Blue/green: run two complete, independent copies of the pipeline as two
+# Helm releases (slot: blue and slot: green - each with its own broker,
+# shards and api PVC, so the single-writer WAL and static shard indices
+# are never shared), and a third, router-only release that owns a stable
+# Service pointing at whichever slot is active:
+#   helm install gpu-blue   <chart> --set blueGreen.slot=blue
+#   helm install gpu-green  <chart> --set blueGreen.slot=green
+#   helm install gpu-router <chart> --set blueGreen.routerOnly=true \
+#        --set blueGreen.router.activeSlot=blue
+#   # cut over (and back) atomically by changing one selector label:
+#   helm upgrade gpu-router <chart> --reuse-values --set blueGreen.router.activeSlot=green
+# See docs/DESIGN_ANALYSIS.md "Blue/green" for history/cutover caveats.
+blueGreen:
+  slot: ""         # "" (off), "blue" or "green": labels every pod app.kubernetes.io/slot
+  routerOnly: false # render only the router Service (for the router release)
+  router:
+    activeSlot: blue
+    name: gpu-telemetry-active
 
 # The broker hosts the custom message queue that connects streamers to
 # collectors. It runs as a single-replica Deployment (it holds the only
@@ -26,6 +95,12 @@ pipeline:
 broker:
   listenPort: 9090
   healthPort: 8081
+  # On SIGTERM the broker stops accepting publishes and waits up to this
+  # long for collectors to empty its buffers before exiting (messages
+  # still buffered after that are dropped). Must be less than
+  # terminationGracePeriodSeconds - the chart's render fails otherwise.
+  drainTimeoutSeconds: 15
+  terminationGracePeriodSeconds: 30
   resources:
     requests:
       cpu: 100m
@@ -45,6 +120,8 @@ streamer:
   csvPath: /data/dcgm_metrics_20261216_current_date.csv
   loop: true
   healthPort: 8081
+  # A streamer holds no state; it stops within one --interval of SIGTERM.
+  terminationGracePeriodSeconds: 15
   image:
     repository: gpu-telemetry-streamer
     tag: latest
@@ -63,6 +140,14 @@ streamer:
 collector:
   replicaCount: 3
   healthPort: 8081
+  # Max messages fetched, written to the api (one POST, one fsync) and
+  # acked per round trip. Batches never wait to fill, so at low rates this
+  # changes nothing; at high rates it is the difference between ~6k and
+  # ~650k msgs/s (see docs/DESIGN_ANALYSIS.md). 1..1000.
+  batchSize: 100
+  # On SIGTERM a collector finishes and acks the batch in flight (bounded
+  # by its 5s write + 2s ack timeouts) and exits within ~1s otherwise.
+  terminationGracePeriodSeconds: 30
   image:
     repository: gpu-telemetry-collector
     tag: latest
@@ -81,6 +166,15 @@ collector:
 api:
   replicaCount: 1
   port: 8080
+  # Graceful shutdown on SIGTERM: fail /healthz and keep serving for
+  # drainDelaySeconds (so the pod leaves the Service's endpoints before
+  # its listener closes), then wait up to shutdownTimeoutSeconds for
+  # in-flight requests, then fsync and close the WAL. drainDelaySeconds +
+  # shutdownTimeoutSeconds must be less than terminationGracePeriodSeconds
+  # - the chart's render fails otherwise.
+  drainDelaySeconds: 5
+  shutdownTimeoutSeconds: 15
+  terminationGracePeriodSeconds: 30
   # Per-GPU retention cap (oldest samples are evicted beyond this); keeps a
   # long-running API process's memory bounded regardless of stream volume.
   maxSamplesPerGPU: 10000
@@ -112,6 +206,13 @@ api:
     enabled: true
     size: 1Gi
     storageClassName: "" # empty = cluster default
+    # Optional PVC dataSource, e.g. to start a green slot from a CSI clone
+    # (or VolumeSnapshot) of the blue slot's WAL volume instead of empty:
+    #   dataSource:
+    #     kind: PersistentVolumeClaim
+    #     name: gpu-blue-gpu-telemetry-api-data
+    # Requires a CSI driver that supports cloning/snapshots.
+    dataSource: {}
     # The WAL is already compacted once, for free, every time cmd/api
     # restarts and replays it (internal/store.NewPersistentStore) - this
     # additionally compacts on a running interval, for a long-lived
@@ -133,6 +234,53 @@ api:
   auth:
     enabled: false
     apiKey: ""
+  # OAuth 2.0 / OIDC JWT bearer tokens on the public query endpoints,
+  # validated in-process (internal/oidc: RS*/PS256/ES* signatures against
+  # the issuer's JWKS, iss, aud, exp/nbf/iat, optional scopes). Can be
+  # combined with auth.enabled, in which case either credential is
+  # accepted (useful while migrating clients from the shared key). Keys
+  # are fetched lazily, so the api starts even if the IdP is briefly
+  # unreachable. The internal ingest endpoint never requires a token -
+  # protect it with networkPolicy.enabled instead.
+  oidc:
+    enabled: false
+    issuer: ""          # exact iss, e.g. https://login.example.com/realms/gpu
+    audience: ""        # required aud, e.g. gpu-telemetry-api
+    jwksURL: ""         # empty = discover from issuer/.well-known/openid-configuration
+    requiredScopes: ""  # comma-separated, e.g. telemetry:read
+  # Optional Envoy sidecar in front of the api: TLS or mTLS termination,
+  # per-request timeouts, retries of failed GETs, JSON access logs, and a
+  # hard 403 on /internal/* so the unauthenticated ingest endpoint is
+  # never reachable through the edge port. The Service gains an "edge"
+  # port; collectors keep using the plain app port inside the cluster.
+  envoy:
+    enabled: false
+    image:
+      repository: envoyproxy/envoy
+      tag: v1.31.2
+      pullPolicy: IfNotPresent
+    port: 8443
+    routeTimeout: 15s
+    retries: 2
+    perTryTimeout: 5s
+    # Keeps Envoy serving after the pod is told to terminate, so requests
+    # still in flight through it (and the api's own drainDelaySeconds)
+    # finish before the proxy exits; uses the native preStop sleep action
+    # (Kubernetes >= 1.30). 0 disables.
+    preStopSleepSeconds: 20
+    tls:
+      enabled: false
+      # A kubernetes.io/tls Secret (tls.crt, tls.key; plus ca.crt when
+      # requireClientCert) - e.g. issued by cert-manager.
+      secretName: ""
+      requireClientCert: false # true = mTLS: clients must present a cert signed by ca.crt
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
   service:
     type: ClusterIP
   image:

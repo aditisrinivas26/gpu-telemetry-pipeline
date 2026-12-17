@@ -1,0 +1,8 @@
+{{- /*
+Renders nothing: exists only so gpu-telemetry.validate (see _helpers.tpl)
+runs on every render, including blueGreen.routerOnly releases in which
+every other workload template is skipped. Helm evaluates the whole chart
+before applying --show-only, so this can't be bypassed by rendering a
+subset of templates either.
+*/ -}}
+{{- include "gpu-telemetry.validate" . }}

@@ -28,4 +28,10 @@ var (
 	// negative per-partition buffer size (make(chan, n) panics on n < 0,
 	// so this is rejected explicitly instead of crashing the broker).
 	ErrInvalidBufferSize = errors.New("mq: buffer size must not be negative")
+	// ErrDraining is returned to producers by the broker's RPC Publish/
+	// PublishBatch once a graceful shutdown has begun (Broker.StartDraining):
+	// the broker stops accepting new messages so collectors can empty the
+	// buffers before the process exits. Over net/rpc it arrives as an
+	// rpc.ServerError carrying this text; use IsDraining to detect it.
+	ErrDraining = errors.New("mq: broker is draining for shutdown")
 )

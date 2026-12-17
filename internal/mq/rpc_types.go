@@ -71,3 +71,66 @@ type InfoArgs struct {
 type InfoReply struct {
 	NumPartitions int
 }
+
+// PublishBatchArgs publishes several keyed messages to Topic in one round
+// trip. Each message is routed by its own Key, exactly as Publish would;
+// messages that land on the same partition are enqueued in slice order.
+type PublishBatchArgs struct {
+	Topic    string
+	Messages []KeyValue
+}
+
+// KeyValue is one message of a PublishBatchArgs.
+type KeyValue struct {
+	Key   string
+	Value []byte
+}
+
+// PublishBatchReply reports how many of the batch's messages were enqueued
+// (a prefix of Messages: publishing stops at the first failure, whose
+// error is the RPC's error).
+type PublishBatchReply struct {
+	Published int
+}
+
+// FetchBatchArgs is FetchArgs plus MaxMessages: the broker long-polls for
+// the first message exactly like Fetch, then returns it together with up to
+// MaxMessages-1 more that are already buffered, without waiting for more.
+type FetchBatchArgs struct {
+	Topic         string
+	Partition     int
+	ConsumerID    string
+	TimeoutMillis int64
+	MaxMessages   int
+}
+
+// FetchedMessage is one message of a FetchBatchReply.
+type FetchedMessage struct {
+	Key    string
+	Value  []byte
+	Offset uint64
+}
+
+// FetchBatchReply carries up to MaxMessages messages in partition order;
+// an empty Messages slice means TimeoutMillis elapsed with nothing to
+// deliver.
+type FetchBatchReply struct {
+	Partition int
+	Messages  []FetchedMessage
+}
+
+// AckBatchArgs acknowledges Count messages of (Topic, Partition) at once.
+type AckBatchArgs struct {
+	Topic     string
+	Partition int
+	Count     int
+}
+
+// NackBatchArgs reports several messages of (Topic, Partition) as failed;
+// each is best-effort requeued, keeping its original offset.
+type NackBatchArgs struct {
+	Topic     string
+	Partition int
+	Messages  []FetchedMessage
+	Reason    string
+}

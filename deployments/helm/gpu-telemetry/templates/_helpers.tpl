@@ -66,4 +66,56 @@ so this can't be skipped by rendering a subset of templates.
 {{- if or (lt (int .Values.collector.replicaCount) 1) (gt (int .Values.collector.replicaCount) 10) -}}
 {{- fail (printf "collector.replicaCount must be between 1 and 10 (got %d) - matches cmd/collector's own --shard-count validation; see README.md's scale trade-offs." (int .Values.collector.replicaCount)) -}}
 {{- end -}}
+{{- if or (lt (int .Values.collector.batchSize) 1) (gt (int .Values.collector.batchSize) 1000) -}}
+{{- fail (printf "collector.batchSize must be between 1 and 1000 (got %d) - the api rejects larger ingest batches." (int .Values.collector.batchSize)) -}}
+{{- end -}}
+{{- if ge (int .Values.broker.drainTimeoutSeconds) (int .Values.broker.terminationGracePeriodSeconds) -}}
+{{- fail (printf "broker.drainTimeoutSeconds (%d) must be less than broker.terminationGracePeriodSeconds (%d), or Kubernetes SIGKILLs the broker mid-drain." (int .Values.broker.drainTimeoutSeconds) (int .Values.broker.terminationGracePeriodSeconds)) -}}
+{{- end -}}
+{{- if ge (add (int .Values.api.drainDelaySeconds) (int .Values.api.shutdownTimeoutSeconds)) (int .Values.api.terminationGracePeriodSeconds) -}}
+{{- fail (printf "api.drainDelaySeconds + api.shutdownTimeoutSeconds (%d) must be less than api.terminationGracePeriodSeconds (%d), or Kubernetes SIGKILLs the api before it closes its WAL." (add (int .Values.api.drainDelaySeconds) (int .Values.api.shutdownTimeoutSeconds)) (int .Values.api.terminationGracePeriodSeconds)) -}}
+{{- end -}}
+{{- if and .Values.api.envoy.enabled (ge (int .Values.api.envoy.preStopSleepSeconds) (int .Values.api.terminationGracePeriodSeconds)) -}}
+{{- fail "api.envoy.preStopSleepSeconds must be less than api.terminationGracePeriodSeconds." -}}
+{{- end -}}
+{{- if not (has .Values.blueGreen.slot (list "" "blue" "green")) -}}
+{{- fail (printf "blueGreen.slot must be \"\", \"blue\" or \"green\" (got %q)." .Values.blueGreen.slot) -}}
+{{- end -}}
+{{- if and .Values.blueGreen.routerOnly (not (has .Values.blueGreen.router.activeSlot (list "blue" "green"))) -}}
+{{- fail (printf "blueGreen.router.activeSlot must be \"blue\" or \"green\" (got %q)." .Values.blueGreen.router.activeSlot) -}}
+{{- end -}}
+{{- if and .Values.api.oidc.enabled (or (not .Values.api.oidc.issuer) (not .Values.api.oidc.audience)) -}}
+{{- fail "api.oidc.enabled requires both api.oidc.issuer and api.oidc.audience." -}}
+{{- end -}}
+{{- if and .Values.api.envoy.enabled .Values.api.envoy.tls.enabled (not .Values.api.envoy.tls.secretName) -}}
+{{- fail "api.envoy.tls.enabled requires api.envoy.tls.secretName (a kubernetes.io/tls Secret)." -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+gpu-telemetry.slotLabel renders the blue/green slot pod label (with a
+leading newline, for use right after other labels), or nothing when
+blueGreen.slot is empty. Deliberately a pod-template label only, never part
+of a Deployment's selector: selectors are immutable, and the per-release
+Services already select by release (app.kubernetes.io/instance); only the
+router release's Service selects by slot.
+*/}}
+{{- define "gpu-telemetry.slotLabel" -}}
+{{- if .Values.blueGreen.slot }}
+app.kubernetes.io/slot: {{ .Values.blueGreen.slot }}
+{{- end }}
+{{- end -}}
+
+{{/*
+gpu-telemetry.podSecurityContext renders podSecurityContext, adding
+fsGroup 65532 when the pod mounts the api's PVC (a freshly provisioned
+volume is otherwise root-owned and the nonroot binary couldn't write its
+WAL). Pass a dict with "root" (the top-level context) and "fsGroup" (bool).
+*/}}
+{{- define "gpu-telemetry.podSecurityContext" -}}
+{{- $ctx := deepCopy (default dict .root.Values.podSecurityContext) -}}
+{{- if .fsGroup -}}
+{{- $_ := set $ctx "fsGroup" 65532 -}}
+{{- end -}}
+{{- toYaml $ctx -}}
 {{- end -}}

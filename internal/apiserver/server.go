@@ -27,21 +27,43 @@ const (
 	pathLivez        = "/livez"
 )
 
+// Option configures optional behavior of New.
+type Option func(*server)
+
+// WithReadiness makes /healthz report 503 "draining" whenever ready returns
+// false. cmd/api uses it to fail readiness at the start of a graceful
+// shutdown, before it stops accepting connections (see --drain-delay).
+func WithReadiness(ready func() bool) Option {
+	return func(s *server) { s.ready = ready }
+}
+
+// WithBearerAuth requires (or, together with an API key, accepts) an
+// OAuth 2.0 / OIDC JWT bearer token on the public query endpoints,
+// validated by v (typically an *oidc.Verifier). nil disables it.
+func WithBearerAuth(v TokenVerifier) Option {
+	return func(s *server) { s.bearer = v }
+}
+
 // New builds the HTTP handler for the API gateway. reader serves the public
 // query endpoints; writer backs the internal ingest endpoint collectors
 // call. Both are typically the same *store.MemoryStore instance. apiKey,
 // if non-empty, requires a matching `X-API-Key` header on the public
-// query endpoints (see requireAPIKey); empty (the default) disables auth
-// entirely, preserving the documented zero-config workflow.
-func New(reader store.Reader, writer store.Writer, apiKey string) http.Handler {
+// query endpoints (see requireAuth); empty (the default) and no
+// WithBearerAuth disables auth entirely, preserving the documented
+// zero-config workflow.
+func New(reader store.Reader, writer store.Writer, apiKey string, opts ...Option) http.Handler {
 	s := &server{reader: reader, writer: writer}
+	for _, opt := range opts {
+		opt(s)
+	}
+	auth := func(h http.HandlerFunc) http.Handler { return requireAuth(apiKey, s.bearer, h) }
 
 	mux := http.NewServeMux()
-	mux.Handle("GET "+pathListGPUs, requireAPIKey(apiKey, http.HandlerFunc(s.listGPUs)))
-	mux.Handle("GET "+pathTelemetry, requireAPIKey(apiKey, http.HandlerFunc(s.getTelemetry)))
-	mux.Handle("GET "+pathGPUSummary, requireAPIKey(apiKey, http.HandlerFunc(s.getGPUSummary)))
-	mux.Handle("GET "+pathFleetSummary, requireAPIKey(apiKey, http.HandlerFunc(s.getFleetSummary)))
-	mux.HandleFunc("POST "+pathIngest, s.ingest) // internal, not behind apiKey - see requireAPIKey's doc comment
+	mux.Handle("GET "+pathListGPUs, auth(s.listGPUs))
+	mux.Handle("GET "+pathTelemetry, auth(s.getTelemetry))
+	mux.Handle("GET "+pathGPUSummary, auth(s.getGPUSummary))
+	mux.Handle("GET "+pathFleetSummary, auth(s.getFleetSummary))
+	mux.HandleFunc("POST "+pathIngest, s.ingest) // internal, not behind auth - see requireAuth's doc comment
 	mux.HandleFunc("GET "+pathHealthz, s.healthz)
 	mux.HandleFunc("GET "+pathLivez, s.livez)
 	return withRequestLogging(mux)
@@ -50,4 +72,6 @@ func New(reader store.Reader, writer store.Writer, apiKey string) http.Handler {
 type server struct {
 	reader store.Reader
 	writer store.Writer
+	ready  func() bool
+	bearer TokenVerifier
 }

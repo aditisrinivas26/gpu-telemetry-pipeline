@@ -10,6 +10,7 @@ a StatefulSet pod ordinal at runtime.
 {{- $cfgName := printf "%s-config" $fullname }}
 {{- $brokerSvc := printf "%s-broker" $fullname }}
 {{- $apiSvc := printf "%s-api" $fullname }}
+{{- if not .Values.blueGreen.routerOnly }}
 {{- range $i := until (int .Values.collector.replicaCount) }}
 ---
 apiVersion: apps/v1
@@ -35,7 +36,11 @@ spec:
         {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: collector
         app.kubernetes.io/shard: "{{ $i }}"
+        {{- include "gpu-telemetry.slotLabel" $ | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ $.Values.collector.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "gpu-telemetry.podSecurityContext" (dict "root" $ "fsGroup" false) | nindent 8 }}
       containers:
         - name: collector
           image: "{{ include "gpu-telemetry.image" (dict "image" $.Values.collector.image "global" $.Values.global) }}"
@@ -54,6 +59,11 @@ spec:
             - --shard-count={{ $.Values.collector.replicaCount }}
             - --collector-id={{ $fullname }}-collector-{{ $i }}
             - --health-addr=:{{ $.Values.collector.healthPort }}
+            - --log-level=$(LOG_LEVEL)
+            - --progress-interval=$(PROGRESS_INTERVAL)
+            - --batch-size={{ $.Values.collector.batchSize }}
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           ports:
             - name: health
               containerPort: {{ $.Values.collector.healthPort }}
@@ -79,4 +89,5 @@ spec:
             initialDelaySeconds: 5
           resources:
             {{- toYaml $.Values.collector.resources | nindent 12 }}
+{{- end }}
 {{- end }}

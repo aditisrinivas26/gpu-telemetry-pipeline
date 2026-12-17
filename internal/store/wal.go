@@ -74,6 +74,34 @@ func (w *WAL) appendLocked(e Entry) error {
 	return w.f.Sync()
 }
 
+// AppendBatch durably writes every entry with a single write and a single
+// fsync - group commit. fsync is by far the most expensive step of Append
+// (hundreds of microseconds to several milliseconds on real disks, versus
+// ~1us to JSON-encode an entry), so amortizing it over a batch is the
+// single biggest lever on WAL-backed ingest throughput; see
+// docs/DESIGN_ANALYSIS.md and BenchmarkPersistentStorePut*. Durability is
+// unchanged: AppendBatch returns only once every entry is on disk.
+func (w *WAL) AppendBatch(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	var buf []byte
+	for _, e := range entries {
+		data, err := json.Marshal(e)
+		if err != nil {
+			return fmt.Errorf("store: wal encode: %w", err)
+		}
+		buf = append(buf, data...)
+		buf = append(buf, '\n')
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.f.Write(buf); err != nil {
+		return fmt.Errorf("store: wal write: %w", err)
+	}
+	return w.f.Sync()
+}
+
 // Compact rewrites the WAL to contain exactly entries - normally the
 // result of MemoryStore.AllEntries(), i.e. precisely what's currently
 // retained - discarding the accumulated history of duplicate-retried and
@@ -209,6 +237,8 @@ type PersistentStore struct {
 	// that Compact finishes and lands in the freshly-compacted file
 	// exactly like any other Put would.
 	mu sync.Mutex
+
+	lock *walLock // held for the store's lifetime; see walLock
 }
 
 // NewPersistentStore replays path's existing WAL contents (if any) into a
@@ -220,7 +250,26 @@ type PersistentStore struct {
 // left off, and the file's growth is bounded to "since the last restart"
 // rather than "since the beginning of time". Also returns how many
 // entries were replayed, for a useful startup log line.
+//
+// It first takes an exclusive lock on the WAL (waiting up to
+// WALLockTimeout for another process to release it) so that two processes
+// can never replay, compact or append to the same file at once - see
+// walLock for why the deployment alone doesn't guarantee that.
 func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, error) {
+	lock, err := acquireWALLock(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	ps, n, err := newPersistentStoreLocked(path, opts...)
+	if err != nil {
+		_ = lock.release()
+		return nil, 0, err
+	}
+	ps.lock = lock
+	return ps, n, nil
+}
+
+func newPersistentStoreLocked(path string, opts ...Option) (*PersistentStore, int, error) {
 	ms := NewMemoryStore(opts...)
 	n, err := ReplayWAL(path, ms)
 	if err != nil {
@@ -240,6 +289,7 @@ func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, err
 	ps := &PersistentStore{MemoryStore: ms, wal: wal}
 	if n > 0 {
 		if err := ps.Compact(); err != nil {
+			_ = wal.Close()
 			return nil, 0, fmt.Errorf("store: compact %s after replay: %w", path, err)
 		}
 	}
@@ -259,6 +309,23 @@ func (s *PersistentStore) Put(ctx context.Context, e Entry) error {
 	return s.MemoryStore.Put(ctx, e)
 }
 
+// PutBatch is Put for many entries with one WAL write + fsync (see
+// WAL.AppendBatch) and one in-memory lock acquisition. Like Put it is
+// write-ahead: nothing reaches memory unless the whole batch is on disk.
+func (s *PersistentStore) PutBatch(ctx context.Context, entries []Entry) error {
+	for _, e := range entries {
+		if e.UUID == "" {
+			return errMissingUUID
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.wal.AppendBatch(entries); err != nil {
+		return fmt.Errorf("store: wal append batch: %w", err)
+	}
+	return s.MemoryStore.PutBatch(ctx, entries)
+}
+
 // Compact rewrites the WAL down to exactly the entries currently retained
 // in the in-memory store (see WAL.Compact for the on-disk crash-safety
 // argument; this adds the in-memory side of it - see the mu field's doc
@@ -271,8 +338,13 @@ func (s *PersistentStore) Compact() error {
 	return s.wal.Compact(s.MemoryStore.AllEntries())
 }
 
-// Close flushes and closes the underlying WAL file. It does not affect
-// the in-memory store, which has no resources of its own to release.
+// Close flushes and closes the underlying WAL file, then releases the WAL
+// lock so a successor process can take over. It does not affect the
+// in-memory store, which has no resources of its own to release.
 func (s *PersistentStore) Close() error {
-	return s.wal.Close()
+	err := s.wal.Close()
+	if lerr := s.lock.release(); err == nil {
+		err = lerr
+	}
+	return err
 }
