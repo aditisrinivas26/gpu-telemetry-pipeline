@@ -718,25 +718,26 @@ make openapi          # (re)generate api/swagger.json and api/swagger.yaml via s
 make docker-build      # build the three container images
 ```
 
-`make test` runs every package's unit tests with the race detector (173
+`make test` runs every package's unit tests with the race detector (181
 top-level tests, zero race warnings as of this pass). Current per-package
-coverage:
+coverage (from a fresh clone; `internal/healthz` varies by about ±1% between
+runs because some of its paths are timing-dependent):
 
 | Package | Coverage |
 |---|---|
-| `internal/healthz` | 95.1% |
-| `internal/telemetry` | 91.8% |
+| `internal/healthz` | 93.4% |
+| `internal/telemetry` | 92.9% |
 | `internal/apiserver` | 91.4% |
+| `internal/store` | 88.2% |
 | `internal/logging` | 87.9% |
-| `internal/store` | 87.6% |
+| `internal/collector` | 87.8% |
 | `internal/mq` | 87.0% |
 | `internal/oidc` | 86.1% |
-| `internal/collector` | 84.0% |
 | `cmd/loadgen` | 57.8% |
 | `cmd/api` | 50.0% |
 | `cmd/collector` | 26.7% |
 | `cmd/streamer` | 15.2% |
-| **total** | **73.6%** |
+| **total** | **74.1%** |
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
@@ -810,7 +811,9 @@ make build
 
 curl http://localhost:8080/api/v1/gpus
 curl "http://localhost:8080/api/v1/gpus?hostname=mtv5-dgx1-hgpu-031"
-curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?start_time=2026-12-16T00:00:00Z&end_time=2026-12-16T23:59:59Z"
+# The streamer stamps each row with the *current* time (not the CSV's), so
+# query a window around now - e.g. today in UTC:
+curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?start_time=$(date -u +%Y-%m-%d)T00:00:00Z&end_time=$(date -u +%Y-%m-%d)T23:59:59Z"
 curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?metric_name=DCGM_FI_DEV_GPU_UTIL&limit=10"
 curl "http://localhost:8080/api/v1/gpus/<uuid>/summary"
 curl "http://localhost:8080/api/v1/fleet/summary"

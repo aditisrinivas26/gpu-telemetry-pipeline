@@ -27,7 +27,8 @@ To reach the API from your machine:
 Then, in another terminal:
 
   curl http://localhost:{{ .Values.api.port }}/api/v1/gpus
-  curl "http://localhost:{{ .Values.api.port }}/api/v1/gpus/<uuid>/telemetry?start_time=2026-01-01T00:00:00Z&end_time=2026-01-01T01:00:00Z"
+  # rows are stamped with the current time, so query a window around now:
+  curl "http://localhost:{{ .Values.api.port }}/api/v1/gpus/<uuid>/telemetry?start_time=$(date -u +%Y-%m-%d)T00:00:00Z&end_time=$(date -u +%Y-%m-%d)T23:59:59Z"
 
 {{- if .Values.api.envoy.enabled }}
 
