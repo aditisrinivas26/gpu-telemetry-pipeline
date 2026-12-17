@@ -1,5 +1,10 @@
 # GPU Telemetry Pipeline — Verification & E2E Test Report
 
+> **Point-in-time report.** This describes the repository at commit `04a1100` (2026-12-16),
+> before the production pass (redelivery, consumer groups, HA, mTLS). Its
+> numbers and "known limitations" are for that commit; README.md describes
+> the current design.
+
 ## 1. Executive Summary
 
 **Status: PASS WITH WARNINGS** (see "Residual Risks" — no defects found or

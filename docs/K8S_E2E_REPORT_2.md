@@ -1,5 +1,10 @@
 # Kubernetes End-to-End Report #2 — Cold-Start Fix, Regression Tests, Re-Verification
 
+> **Point-in-time report.** This describes the repository at commit `ceea783` (2026-12-16),
+> before the production pass (redelivery, consumer groups, HA, mTLS). Its
+> numbers and "known limitations" are for that commit; README.md describes
+> the current design.
+
 > **Update (PROMPTS_LOG.md Entry 7):** §4's busy-loop finding below is
 > now **fixed** (`mq.IsConnectionLost` + reconnect loops in
 > `cmd/streamer`/`cmd/collector`), verified both via new regression tests

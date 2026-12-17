@@ -1,6 +1,6 @@
 # Running the pipeline in production
 
-`values.yaml`'s defaults are the single-node demo the README walks through.
+`values.yaml`'s defaults are the single-node demo the README walks through. The README's "Architecture & design trade-offs" covers how each component works. This document covers running the production shape.
 [`values-production.yaml`](../deployments/helm/gpu-telemetry/values-production.yaml)
 turns on everything below. Every item is tested in CI on a 3-node kind
 cluster with Calico (`.github/workflows/ci.yml`, `scripts/e2e-k8s.sh`).
@@ -51,7 +51,7 @@ Prerequisites:
   - api app port: from collectors, the other api replicas, and `networkPolicy.apiClients`.
   - Replication port: api replicas only.
   - Health/metrics ports: open.
-- **Pods** run under the restricted Pod Security Standard. ServiceAccount tokens are mounted only on broker and api pods in HA mode, whose Role allows `get/create/update` on Leases and nothing else.
+- **Pods** run under the restricted Pod Security Standard. ServiceAccount tokens are mounted only on broker and api pods in HA mode. Their Role allows `get/create/update` on Leases, plus, for broker HA, on EndpointSlices (the leader points the broker Service at itself), and nothing else.
 - **Not included:** image signing and scanning, and secret rotation beyond what cert-manager does for the internal certificate. Use your platform's tooling for these.
 
 ## Scaling
@@ -86,7 +86,7 @@ Logs are JSON. INFO carries lifecycle events and 30 s progress summaries; DEBUG 
 
 ## Upgrades
 
-- Use `helm upgrade … --reset-then-reuse-values` (Helm ≥ 3.14), never `--reuse-values` (see README).
+- Use `helm upgrade … --reset-then-reuse-values` (Helm ≥ 3.14), never `--reuse-values` (see README "Kubernetes (Helm)").
 - **Broker (HA):** pods roll one at a time (`maxUnavailable: 1, maxSurge: 0`). A gracefully stopping leader releases its lease, so the standby takes over immediately.
 - **api (HA):** the StatefulSet rolls replicas one at a time. A replica returns to readiness only after re-syncing from the leader.
 - **Image tags** default to the chart's `appVersion`, so a chart version pins its images. Override with `<component>.image.tag`.
@@ -110,5 +110,5 @@ There is no backup of in-flight queue state beyond the standby broker. It is tra
 | BrokerStandbyNotInSync | standby logs (`replication follower lagging`) | Standby pod crashlooping or starved. Fix it; it re-snapshots on its own. |
 | QueueBacklog | `/stats` on the broker leader, collector `write_errors` | Collectors too few (scale) or the api slow/failing (check api logs and `write_errors`). |
 | Redeliveries | collector restarts, batch latency | Collectors crashing or exceeding `visibilityTimeout`. Raise it, or lower `collector.batchSize`. |
-| CollectorLostEntries | collector ERROR logs `batch lost` | The api *and* the broker were unreachable from a collector for the whole local-retry budget. Investigate the network. |
+| CollectorLostEntries | collector ERROR logs `batch lost`; broker `redelivered_total` | The api *and* the broker were unreachable from a collector for the whole local-retry budget. Investigate the network. The broker still redelivers the batch after the visibility timeout unless it crashed too, so this counts *possible* loss: compare with the store's counts before assuming data is gone. |
 | api standby not ready | `kubectl logs …api-N` (`replication snapshot complete`?) | Still copying the retained window from the leader. Large windows take longer; the startupProbe allows 10 min. |

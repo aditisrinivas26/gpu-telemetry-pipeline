@@ -11,6 +11,15 @@ over loopback TCP. Read the absolute figures as an upper bound for one
 broker plus one API on one host with zero network latency. The ratios
 between them are what carry over to a cluster.
 
+> **How this relates to the README.** This analysis was written during the
+> observability, shutdown, security and scale pass. The production pass
+> that followed implemented several of its recommendations: redelivery
+> with a visibility timeout, consumer groups, broker and api HA, and
+> internal mTLS. The sections below are updated to match. Where they
+> describe how the code used to behave, they say so. The
+> [README](../README.md) describes the current design, and
+> [PRODUCTION.md](PRODUCTION.md) the production deployment.
+
 Contents:
 
 1. [Logging and observability](#1-logging-info--debug-and-observability)
@@ -49,16 +58,16 @@ Contents:
   - A `/healthz` 503 is INFO, not ERROR, because it is the *expected* response during a graceful drain. The live minikube test first showed it at ERROR, which was then fixed.
 - **Time-based progress** (`logging.StartProgress`, `--progress-interval`, default 30s) on the streamer, collector and broker. Each line carries counters and a rate, for example `collector progress processed=… malformed=… write_errors=… batches=… rate_per_s=…`. The broker's line is a queue summary: `buffered, capacity, published, delivered, acked, nacked, dropped, publish_rate_per_s`. Log volume is bounded at any throughput.
 - DEBUG call sites in hot loops are guarded by `log.Enabled(ctx, slog.LevelDebug)`, so INFO-level production builds pay nothing for them, not even argument boxing.
-- **Prometheus `/metrics` on the broker**, on the existing `--health-addr` port, in stdlib-only text exposition format:
+- **Prometheus `/metrics`**, in stdlib-only text exposition format (`internal/metrics`). It started on the broker, on the existing `--health-addr` port; the production pass added it to every component. The broker's queue series:
 
   ```
   gpu_telemetry_mq_buffered_messages{topic,partition}
+  gpu_telemetry_mq_inflight_messages{topic,partition}
   gpu_telemetry_mq_capacity_messages{topic,partition}
-  gpu_telemetry_mq_{published,delivered,acked,nacked,dropped}_total{topic,partition}
-  gpu_telemetry_mq_draining
+  gpu_telemetry_mq_{published,delivered,acked,nacked,redelivered,dropped}_total{topic,partition}
   ```
 
-  `buffered` is the queue-depth signal for alerting and autoscaling (section 7). `Stats` gained `Published`, which is exact because offsets are now gapless (section 7).
+  `buffered` is the queue-depth signal for alerting and autoscaling (section 7). `Stats` gained `Published`, which is exact because offsets are gapless (section 7). `dropped_total` stays at 0, since the queue never drops a message; it is kept so existing dashboards don't break. The full list for every component is in [PRODUCTION.md](PRODUCTION.md) "Observability".
 
 ### Verified
 
@@ -73,7 +82,7 @@ Contents:
 ### Audit findings (bugs, not just gaps)
 
 1. **`cmd/api` exited before it finished shutting down.** `main` ran `Shutdown` in a goroutine and returned as soon as `ListenAndServe` returned `http.ErrServerClosed`. `ListenAndServe` returns that the moment `Shutdown` *starts*, so the process could exit while requests (including collector ingest) were still in flight. The `closer.Close()` that fsyncs and closes the WAL, and stops the compaction ticker, was reached only by luck.
-2. **The collector could lose a message on SIGTERM.** It called `consumer.Next(ctx)` with the signal context. Cancelling an in-flight long-poll abandons it on the client, but the broker keeps polling on the call's behalf and dequeues the next message into a reply nobody reads. That message is then counted as delivered and is gone for good, because this queue has no in-flight/visibility-timeout tracking. `TestCancelledFetchLosesMessageButDeadlineFetchDoesNot` reproduces this deterministically.
+2. **The collector could lose a message on SIGTERM.** It called `consumer.Next(ctx)` with the signal context. Cancelling an in-flight long-poll abandons it on the client, but the broker keeps polling on the call's behalf and dequeues the next message into a reply nobody reads. That message was then counted as delivered and gone for good, because the queue had no in-flight tracking at the time. It has one now; see the failure-mode table below. `TestCancelledFetchLosesMessageButDeadlineFetchDoesNot` reproduces this deterministically.
 3. **A deadline race had the same effect.** `RemoteConsumer.Next` asked the broker to poll for exactly the time left on the client's deadline. Both timers expired together, so a message dequeued in the last moment hit the same lost-reply path. `Next` also computed the timeout once, outside its retry loop, so later polls asked for more time than was left.
 4. **The broker dropped its buffers on every restart.** SIGTERM closed the listener and every connection immediately, so up to `partitions × bufferSize` buffered messages were lost on every broker restart or rollout.
 5. **No grace-period alignment.** The chart didn't set `terminationGracePeriodSeconds` anywhere, and nothing tied it to any shutdown timeout.
@@ -86,7 +95,7 @@ Contents:
 |---|---|---|---|
 | **api** (`cmd/api serve`) | (1) `/healthz` → 503 "draining" (`apiserver.WithReadiness`) while the listener keeps serving; (2) wait `--drain-delay` for the endpoints controller and kube-proxy (and Envoy) to stop routing here; (3) `srv.Shutdown`, which waits for in-flight requests up to `--shutdown-timeout`, then force-close; (4) only then `closer.Close()`, which stops the compaction goroutine, fsyncs and closes the WAL, and releases the WAL lock; (5) `main` returns only after all four steps. A second signal kills immediately. | `drainDelaySeconds` 5 + `shutdownTimeoutSeconds` 15 < `terminationGracePeriodSeconds` 30, **enforced at render time** | `api.*Seconds` |
 | **api WAL** | `store.NewPersistentStore` takes an exclusive `flock` on `<wal>.lock` *before* replay and holds it for the store's life. A successor waits, logging "waiting for another process to release the wal lock", until its predecessor exits (the kernel releases a flock even on crash), then replays everything the predecessor wrote. | `store.WALLockTimeout` 2m | n/a |
-| **broker** (`--role=broker`) | Readiness off; `StartDraining()` makes `Publish`/`PublishBatch` return `ErrDraining`, while Fetch/Ack/Nack keep working; `WaitDrained` until every partition is empty or `--drain-timeout`; then close. Logs `broker draining buffered=N`, then `broker drained` or `drain timed out; dropping remaining`. | `drainTimeoutSeconds` 15 < grace 30, enforced | `broker.drainTimeoutSeconds` |
+| **broker** (`--role=broker`) | Readiness off; `StartDraining()` makes `Publish`/`PublishBatch` return `ErrDraining`, while Fetch/Ack/Nack keep working; `WaitDrained` until no partition has a pending message (ready *or* in flight), or `--drain-timeout`; then close. Logs `broker draining pending=N`, then `broker drained`, or a WARN `drain timed out` with the remaining count. In HA mode a stopping leader then releases its Lease, so the standby takes over at once with whatever remains. | `drainTimeoutSeconds` 15 < grace 30, enforced | `broker.drainTimeoutSeconds` |
 | **collector** | Fetches run under `context.WithoutCancel(ctx)` with a 1s deadline (the `internal/collector` package's `FetchWindow` variable), never a cancelled context, and the broker polls for `deadline − 250ms` (`fetchReplyGrace`), so it always answers while the client still listens. A batch already fetched is always written and Acked, or Nacked, under fresh bounded contexts (5s write, 2s ack) before `Run` returns. `ctx` is checked only between batches. | ~1s idle, ≤ ~8s mid-batch; grace 30 | `collector.terminationGracePeriodSeconds` |
 | **streamer** | Stops within one `--interval`. While the broker is draining, `IsDraining` rows are counted (`dropped_while_broker_draining`) and dropped with a single INFO line rather than a WARN per row; the CSV is replayed anyway. | grace 15 | `streamer.terminationGracePeriodSeconds` |
 | **health server** | `Close` is bounded (2s, then force-close); `ReadHeaderTimeout` 5s. | 2s | n/a |
@@ -123,8 +132,8 @@ Contents:
 | Event | Implemented behavior | Covered by |
 |---|---|---|
 | Collector gets SIGTERM mid-batch | Finishes the write, then Acks the batch (or Nacks it so the broker redelivers). Nothing is lost. | `TestPartitionConsumerFinishesInFlightBatchOnShutdown` |
-| Broker connection dies mid-batch; store write succeeds | Entries are stored. The Ack is lost too, so the broker's `acked` counter undercounts, but nothing is lost or duplicated. | (stats only) |
-| Broker connection dies mid-batch; store write fails | The Nack can't reach the broker, and the collector holds the only copy. It retries the write locally (`LocalWriteRetries` = 3, with backoff). If every retry fails, the entries are counted in `Lost` (progress and shutdown logs) and an ERROR is logged. Before this audit they were dropped silently. | `TestBatchSurvivesConnectionLossWhenStoreRecovers`, `TestBatchLossIsCountedWhenEverythingFails` |
+| Broker connection dies mid-batch; store write succeeds | Entries are stored, but the Ack is lost. The broker still holds the batch in flight, so it redelivers it after the visibility timeout, and the store's `(uuid, metric, timestamp)` dedup absorbs the duplicate. | `TestCrashedConsumerBatchIsRedelivered` (redelivery); store dedup tests |
+| Broker connection dies mid-batch; store write fails | The Nack can't reach the broker. The collector retries the write locally (`LocalWriteRetries` = 3, with backoff), and if every retry fails it counts the entries in `Lost` and logs an ERROR. The broker still holds the batch in flight and redelivers it after the visibility timeout, unless the broker itself crashed (default install). So `Lost` is an upper bound on real loss: it counts entries that may yet be redelivered. (The local retry predates redelivery, when the collector really did hold the only copy; it still covers a broker crash.) | `TestBatchSurvivesConnectionLossWhenStoreRecovers`, `TestBatchLossIsCountedWhenEverythingFails` |
 | Collector **crashes** (SIGKILL, OOM) mid-batch | **Redelivered** (implemented in the production pass). The broker tracks delivered-but-unacked messages and redelivers them after `--visibility-timeout` (30 s), or immediately when a consumer-group member's lease expires. Before this, the batch was lost. | `TestCrashedConsumerBatchIsRedelivered`, `TestExpiredMemberIsReassignedAndItsBatchRedelivered`; live `kill -9` of a collector (2 messages redelivered, published = acked = stored) |
 | Broker crashes | Default install: everything buffered is lost (single in-memory broker). With `broker.ha.enabled`, the standby, which received every publish before it was acknowledged, takes over with every unacknowledged message. | `TestFailoverKeepsEveryUnackedMessage`; CI e2e (leader kill under load, no-loss check) |
 | api crashes mid-append | A torn final WAL line is skipped on replay, and the post-replay compaction removes it before any new append. | `TestTornTailIsCompactedAwayBeforeNewAppends` |
@@ -155,10 +164,13 @@ docs/PRODUCTION.md lists their limits: synchronous only to *in-sync* standbys, a
 ### Invariants that constrain any pattern here
 
 - **The api's WAL has exactly one writer.** One RWO PVC per api, now also flock-guarded. Two api processes must never share a WAL.
-- **Each broker owns its own in-flight messages.** Two brokers can't be one queue.
-- **Shard indices are static.** Each streamer/collector Deployment's `--shard-index` is baked in at render time, so two copies of "shard 2" consuming the same broker would split that shard's partitions between them unpredictably.
+- **Each broker owns its own in-flight messages.** Two independent brokers can't be one queue. An HA leader/standby pair is still one queue: only the leader serves.
+- **In static mode, shard indices are fixed.** Each streamer/collector Deployment's `--shard-index` is baked in at render time, so two copies of "shard 2" consuming the same broker would split that shard's partitions between them unpredictably. Group mode removes this constraint, but two slots still need separate brokers, by the previous invariant.
 
-The consequence: a blue/green slot must be a **complete, independent pipeline**, not a second copy of the api behind a shared broker or PVC. Rolling updates within one slot stay as they are: `Recreate` for the api and broker, rolling for the stateless shards.
+The consequence: a blue/green slot must be a **complete, independent pipeline**, not a second copy of the api behind a shared broker or PVC. Rolling updates within one slot work as follows:
+- the single api and the single broker use `Recreate`;
+- with HA, the broker rolls one pod at a time and the api StatefulSet rolls its replicas in order;
+- the stateless shards roll normally.
 
 ### Implemented (opt-in): slot releases plus a router release
 
@@ -209,7 +221,7 @@ A static-config Envoy container in the api pod (`templates/envoy-configmap.yaml`
 - **The broker's `net/rpc` stream.** Envoy's `tcp_proxy` could add mTLS to the broker connections, but it can't do request-level retries or timeouts on a custom binary protocol. Retrying a raw `Publish` would duplicate messages.
 - **Egress from collectors to the api.** That would need a sidecar per collector pod, which a mesh does better.
 
-If mTLS is wanted on *every* hop, the right tool is a mesh (Istio or Linkerd) injecting sidecars everywhere, which supersedes this chart's sidecar. The chart's option is the zero-dependency middle ground: harden the one externally exposed hop.
+mTLS on *every* internal hop no longer needs a sidecar: the production pass added it in-app (`tls.enabled`, `internal/tlsutil`), covering streamer and collector to broker, standby to leader, and collector to api. A mesh (Istio or Linkerd) remains the alternative where the platform already runs one. The Envoy sidecar's job is the one externally exposed hop.
 
 ---
 
@@ -250,13 +262,14 @@ If mTLS is wanted on *every* hop, the right tool is a mesh (Istio or Linkerd) in
   - A *presented but invalid* credential is rejected outright and never falls through to the other one.
   - Failures return 401 with an RFC 6750 `WWW-Authenticate: Bearer realm=…, error="invalid_token"` challenge. The reason is logged at WARN, but the response body stays generic so it can't be used as a validation oracle.
   - Validated claims are available to handlers via `apiserver.ClaimsFrom(ctx)`.
-- **Internal ingest stays unauthenticated, and is now actually fenced.** `networkPolicy.enabled` adds ingress-only policies:
-  - Broker MQ port: only this release's streamer and collector pods.
-  - API app port, which also serves ingest: only this release's collectors, plus `networkPolicy.apiClients` (or same-namespace pods) when Envoy is off. With Envoy on, public clients get only the `edge` port, which also 403s `/internal/*` at L7.
+- **Internal ingest is fenced by NetworkPolicy, and authenticated by mTLS when `tls.enabled`.** With TLS on, ingest requires a client certificate signed by the internal CA (`WithIngestClientCert`); without one it returns 401. `networkPolicy.enabled` adds ingress-only policies:
+  - Broker MQ port: only this release's streamer and collector pods, and the other broker.
+  - API app port, which also serves ingest: only this release's collectors and the other api replicas, plus `networkPolicy.apiClients` (or same-namespace pods) when Envoy is off. With Envoy on, public clients get only the `edge` port, which also 403s `/internal/*` at L7.
+  - API replication port: api replicas only.
   - Health/metrics ports stay open for probes and scraping.
   - Egress is untouched, so the api can reach the IdP's JWKS endpoint.
-  - These policies are ingress-only and enforced by the CNI: verified to install and render on minikube, whose default CNI doesn't enforce NetworkPolicy, so enforcement itself wasn't observed.
-- **Why not authenticate ingest with tokens too?** Collector-to-API is service-to-service inside one trust domain. The strong options there are mTLS identity (a mesh, or an Envoy sidecar on collectors) or Kubernetes projected ServiceAccount tokens validated with `TokenReview`. Both add per-request cost on the hottest path. The OIDC verifier *could* validate ServiceAccount tokens, since the cluster's issuer publishes a JWKS, but distributing user-facing OIDC configuration to every collector would conflate two trust boundaries. The recommended path is NetworkPolicy now and a mesh with mTLS later.
+  - Enforcement depends on the CNI. minikube's default CNI doesn't enforce NetworkPolicy, so the first live run only showed the policies install. CI now runs on kind with Calico and checks enforcement: a pod outside the release can't reach the broker port or the api replication port, ingest without a client certificate gets 401, and plaintext is refused (`scripts/e2e-k8s.sh`).
+- **Why mTLS rather than tokens for ingest?** Collector-to-API is service-to-service inside one trust domain. The strong options there are mTLS identity (a mesh, or an Envoy sidecar on collectors) or Kubernetes projected ServiceAccount tokens validated with `TokenReview`. Both add per-request cost on the hottest path. The OIDC verifier *could* validate ServiceAccount tokens, since the cluster's issuer publishes a JWKS, but distributing user-facing OIDC configuration to every collector would conflate two trust boundaries. mTLS gives a service identity at handshake cost only, with no per-request check, so that is what was built.
 - **Body limit:** raised to 4 MiB for batch ingest, still bounded, with at most `store.MaxIngestBatch` (1000) entries per request (413 beyond that).
 
 ### Verified
@@ -368,7 +381,7 @@ Batch sizes were what mattered: collector batch 1 / 10 / 100 / 500 gave 8.3k / 7
 | FNV-1a partition hash of `host/gpu` | **9 ns** |
 | `store.ParseEntry` (validate + parse float/time, 0 allocs) | **70 ns** |
 | `MemoryStore.Put`, in order | **140 ns** (7.1M entries/s inside the lock with `PutBatch`) |
-| in-process publish → consume (channel handoff) | **317 ns** |
+| in-process publish → consume → ack, with in-flight tracking | **~600 ns** (317 ns on the earlier channel-based queue, which had no in-flight tracking) |
 | CSV encode / decode a row (after pooling) | 346 / 271 ns |
 | JSON-marshal an entry | 488 ns |
 | `MemoryStore.Put`, out of order into a full 10k history | **17 µs** (O(n) slice shift) |
@@ -388,12 +401,12 @@ So "processed in nanoseconds" is true only of the in-memory bookkeeping: counter
   - Retention fills at `R / GPUs` samples per second per GPU, so at high rates memory is set by retention, not by rate.
 - **WAL size** ≈ 262 B per entry, and it grows at `R × 262 B/s` between compactions. At 1M/s that is about **940 GB/hour**. The chart's 1 Gi PVC and 1 h compaction interval are sized for this demo (around 1 msg/s per shard), not for high rates, and would fill in about 4 s at 1M/s.
 - **fsync budget:** throughput ≈ `batch × 1/fsync_latency`. On macOS: 500 / 4 ms ≈ 125k/s theoretical, 72k measured. On Linux NVMe at ~0.2 ms: about 2.5M/s theoretical, bounded by encoding long before then.
-- **Partitions and consumers:** one batched partition consumer moved 385k msg/s on loopback. In a cluster, with 0.3 ms RTT and real CPU limits, plan on about 50–100k msg/s per partition consumer. Partitions cap consumer parallelism, so `partitions ≥ ceil(R / per-partition rate)`. Collectors beyond `partitions` sit idle (`AssignPartitions`).
+- **Partitions and consumers:** one batched partition consumer moved 385k msg/s on loopback. In a cluster, with 0.3 ms RTT and real CPU limits, plan on about 50–100k msg/s per partition consumer. Partitions cap consumer parallelism, so `partitions ≥ ceil(R / per-partition rate)`. In static mode collectors beyond `partitions` sit idle (`AssignPartitions`); in group mode the chart refuses to scale past `partitions`.
 
 ### 1 million msgs/s: what it would take with this architecture
 
 - **Batching everywhere:** done. The streamer still publishes one row per `--interval` because it simulates an exporter; producers at this rate must use `PublishBatch` (as `loadgen` does).
-- **20–40 partitions** at 50k msg/s each, so `pipeline.partitions: 32`; and `collector.replicaCount` of 8–10, raising the 10 cap, which is only a convention enforced in three places, if needed. Collector `batchSize` 500–1000.
+- **20–40 partitions** at 50k msg/s each, so `pipeline.partitions: 32`. Collectors in group mode, scaled up to the partition count (the production overlay allows 16 on 32 partitions). Collector `batchSize` 500–1000.
 - **One broker at about 1M/s** is at the edge of its measured single-process ceiling (650–860k with co-located load). Plan two broker processes, each owning half the partitions, which needs a partition→broker map in clients. This is the point where a real log (Kafka, Redpanda, NATS JetStream) becomes cheaper than extending this broker: replication, durable segments and consumer groups come with it.
 - **API store at 1M/s is the real wall.**
   - The single `MemoryStore` mutex tops out around 7M puts/s in theory, but JSON decode plus HTTP per entry is about 3 µs of CPU, so roughly 3 cores just for ingest.
@@ -420,10 +433,10 @@ The parts of this repo that survive at 10M/s:
 - graceful drain.
 
 The parts that don't:
-- a leader/standby broker, now implemented, whose throughput is still one process's;
+- a leader/standby broker (now implemented), whose throughput is still one process's;
 - the single-process in-memory store per api replica.
 
-Static partition assignment *does* survive now, as opt-in consumer groups.
+Static partition assignment is no longer a limit at this scale: consumer groups replace it.
 
 ### Other scale notes
 
@@ -434,69 +447,70 @@ Static partition assignment *does* survive now, as opt-in consumer groups.
 
 ## 7. Dynamic scaling and MQ FIFO ordering
 
-### Why scaling is static today
+### Static shards (the default), and why they can't be autoscaled
 
-Each streamer and collector shard is its own single-replica Deployment, with `--shard-index=i --shard-count=N` rendered into its args by `helm template`:
+In `collector.mode: static`, each streamer and collector shard is its own single-replica Deployment, with `--shard-index=i --shard-count=N` rendered into its args by `helm template`:
 
 - **Collectors:** `mq.AssignPartitions(P, i, N)` gives partition `p` to collector `p mod N`, computed locally, with no coordination and no broker-side membership.
 - **Streamers:** `telemetry.Shard` gives host `h` to streamer `hash(h) mod N`.
 - **Scaling changes `N`, and changing `N` reshuffles everything.** Every surviving shard's assignment changes, so all of them must restart with the new `--shard-count`. `helm upgrade` does exactly that, through a changed args hash; a live rebalance isn't possible.
 - **An HPA can't drive it.** An HPA resizes `replicas` of *one* Deployment, but here there are N Deployments of 1 replica each, and the index is baked into each one. A StatefulSet with ordinal-derived indices would still need `N` in every pod, so scaling would still restart every pod.
 
-### Dynamic scaling (now implemented: `collector.mode: group`)
+Static mode stays the default because it is the exercise's model and needs nothing from the broker. Consumer groups are the dynamic alternative.
 
-What follows was the design. Items 1–4 are now built:
-- **Consumer groups:** `internal/mq/groups.go` and `internal/collector/group.go`.
-- **Visibility timeout:** `internal/mq/partition.go`.
-- **Autoscaling hooks:** the HPA and KEDA `ScaledObject` templates in `templates/collector-group.yaml`.
+### Dynamic scaling: consumer groups (`collector.mode: group`)
 
-Assignment is round-robin over sorted member IDs, not sticky: a rebalance can move more partitions than strictly necessary. Each collector finishes and acks its in-flight batch before switching, so this costs only a brief pause, not correctness.
+Implemented in `internal/mq/groups.go` (broker side), `internal/collector/group.go` (collector side) and `templates/collector-group.yaml` (Deployment, HPA, KEDA `ScaledObject`).
 
-**Collectors on queue depth.**
+1. **Membership.** A collector calls `JoinGroup` and heartbeats every third of its session timeout (`collector.sessionTimeout`, default 15 s).
+   - When a member joins, leaves, or misses heartbeats for the session timeout, the broker bumps the group's *generation* and reassigns partitions round-robin over the sorted member IDs.
+   - Collectors need no index, so they run as one Deployment with `replicas: N`.
+2. **Fencing.** Every group fetch carries the member's generation and is refused unless that member owns the partition in the current generation. A replaced owner gets `ErrNotAssigned`, an expired one `ErrUnknownMember`. So two members can never consume one partition concurrently after a rebalance.
+   - On revocation a collector finishes and acks its in-flight batch before moving on (`ErrRevoked`). This is the graceful-shutdown loop from section 2.
+3. **Delivery safety.** Delivered messages are tracked in flight until acked.
+   - An expired member's in-flight messages are redelivered immediately.
+   - Any other unacked message is redelivered after the visibility timeout (`broker.visibilityTimeout`, default 30 s).
+   - Before this, a consumer that *crashed* mid-batch lost that batch. Rebalancing makes that matter more, because consumers come and go more often.
+4. **Autoscaling.** `collector.autoscaling` renders either an HPA on CPU (needs metrics-server), or a KEDA `ScaledObject` (`collector.autoscaling.keda`) using the Prometheus scaler on `sum(gpu_telemetry_mq_buffered_messages)` with a per-replica target.
+   - The chart refuses `maxReplicas > pipeline.partitions`, since extra consumers would own nothing.
+   - Partitions must therefore be over-provisioned up front. Changing the partition count re-hashes keys and breaks per-GPU ordering (below), so it's a planned operation, not an autoscaling one.
 
-1. **Signal: done.** The broker's `/metrics` exports `gpu_telemetry_mq_buffered_messages{partition}`, and the rate of `published_total` is the producer rate. Alert, or scale, when `sum(buffered) / sum(capacity)` stays above about 50%, or when backlog divided by consumption rate exceeds an SLO such as 5 s. Scale down when the backlog has been about 0 for 10 minutes, with a stabilization window so it doesn't flap.
-2. **Membership: needed.** Replace static `AssignPartitions` with broker-side consumer groups:
-   - Consumers `Join(group)` and heartbeat.
-   - The broker owns `partition → consumer` leases with a TTL.
-   - On a membership change it revokes leases. A consumer finishes and acks its in-flight batch before releasing, which is exactly the graceful-shutdown loop already built in section 2.
-   - The broker then reassigns, with sticky assignment to minimize movement.
-   - Collectors then need no index: one Deployment, `replicas: N`, scalable by HPA or KEDA.
-3. **Autoscaler:** KEDA `prometheus` scaler on `sum(gpu_telemetry_mq_buffered_messages)` with a per-replica target, or the HPA with an External metric through the Prometheus Adapter.
-   - `maxReplicas = partitions`, since extra consumers would idle, so partitions must be over-provisioned up front. Changing a partition count re-hashes keys and breaks per-GPU ordering (below), so it's a planned operation, not an autoscaling one.
-4. **Delivery safety:** add in-flight tracking, meaning a visibility timeout: an unacked delivered message is redelivered after `T`. Without it, a consumer that *crashes* mid-batch loses that batch; graceful shutdown is covered, crashes aren't. Consumer groups make this more important, because rebalances happen more often.
+**The signal.** The broker's `/metrics` exports `gpu_telemetry_mq_buffered_messages{partition}`, and the rate of `published_total` is the producer rate.
+- Scale up, or alert, when `sum(buffered) / sum(capacity)` stays above about 50%, or when backlog divided by consumption rate exceeds an SLO such as 5 s. The chart's PrometheusRule alerts at 80%.
+- Scale down when the backlog has been about 0 for 10 minutes, with a stabilization window so it doesn't flap.
+- A rate-based alternative: `desired = clamp(ceil(publish_rate / per_collector_capacity × 1.3), 1, partitions)`, using `rate(gpu_telemetry_mq_published_total[1m])`. It reacts *before* the backlog builds, which suits a known, steady producer population. In practice, combine both: rate for steady state, queue depth to catch stalls.
 
-**Collectors on streamer rate or count:**
-- `desired = clamp(ceil(publish_rate / per_collector_capacity × 1.3), 1, partitions)`, using `rate(gpu_telemetry_mq_published_total[1m])`. That reacts *before* the backlog builds, which suits a known, steady producer population.
-- In practice, combine both signals: rate for steady state, queue depth to catch stalls.
+**Not built:**
+- **Sticky assignment.** A rebalance can move more partitions than strictly necessary. Because each collector finishes its in-flight batch first, this costs a brief pause, not correctness.
 
-**Streamers:**
-- Scaling them doesn't fit. In production they *are* the DCGM exporters, one per GPU node as a DaemonSet, so their count is the node count, not a scaling decision. Here they're simulators sharded by host.
-- Making them scalable would need hosts leased the same way partitions are.
+**Streamers.** Scaling them doesn't fit. In production they *are* the DCGM exporters: with `streamer.source: dcgm` the chart runs one per GPU node as a DaemonSet, so their count is the node count, not a scaling decision. In CSV mode they're simulators sharded by host, and making them elastic would need hosts leased the way partitions are.
 
 ### Is FIFO ordering needed?
 
 **What matters is per-GPU, per-metric ordering, not global ordering.** Telemetry consumers ask "this GPU's samples between t1 and t2". Interleaving between GPUs is irrelevant.
 
-What the system guarantees today:
+What the system guarantees:
 
 1. **Per-key routing.** The streamer publishes with key `Hostname + "/" + GPUID`. `partitionFor` (FNV-1a mod P) sends every sample of a GPU to the same partition, so a GPU's samples are totally ordered within one partition.
-2. **Per-partition FIFO for first delivery, with offsets that match delivery order (fixed here).**
-   - Before: `publish` incremented the offset atomically and *then* did the channel send. Two concurrent publishers to one partition (streamers sharing a partition, or `PublishBatch` calls) could take offsets 5 and 6 and enqueue 6 before 5. Offsets then wouldn't match delivery order, breaking `Message.Offset`'s documented "per-partition sequence number" contract and any gap or duplicate detection built on it. A failed or abandoned publish also burned an offset.
-   - Now: a per-partition 1-slot semaphore serializes assign-and-enqueue, and still honors ctx and close. The offset is committed only after a successful enqueue, so offsets are gapless and strictly match delivery order.
-   - Tests: `TestOffsetsMatchDeliveryOrderUnderConcurrentPublishers` (16 publishers × 500, consumed offsets exactly 1..8000 in order) and `TestAbandonedPublishLeavesNoOffsetGap`. Cost: the whole in-process publish → consume handoff, lock included, measures 317 ns (`BenchmarkInProcessPublishNext`). That's negligible next to a 100 µs RPC. No before/after benchmark was taken.
-   - Batches preserve order. `nextBatch` drains in channel order, `FetchBatch` returns slice order, and the collector writes a batch with one `PutBatch` in that order.
-3. **One consumer per partition.** Static assignment guarantees it, so there are no competing consumers reordering a partition.
+2. **Per-partition FIFO for first delivery, with offsets that match delivery order.**
+   - Originally, `publish` incremented the offset atomically and *then* did the channel send. Two concurrent publishers to one partition (streamers sharing a partition, or `PublishBatch` calls) could take offsets 5 and 6 and enqueue 6 before 5. Offsets then didn't match delivery order, breaking `Message.Offset`'s documented "per-partition sequence number" contract and any gap or duplicate detection built on it. A failed or abandoned publish also burned an offset.
+   - The first fix serialized assign-and-enqueue with a per-partition 1-slot semaphore. The queue has since been rewritten as a mutex-guarded ready slice plus an in-flight map. The offset is assigned and the message appended under that one lock, so offsets are gapless and strictly match delivery order.
+   - Tests: `TestOffsetsMatchDeliveryOrderUnderConcurrentPublishers` (16 publishers × 500, consumed offsets exactly 1..8000 in order) and `TestAbandonedPublishLeavesNoOffsetGap`.
+   - Cost: an in-process publish → consume → ack, lock and in-flight bookkeeping included, measures about 600 ns (`BenchmarkInProcessPublishNext`). That is negligible next to a 100 µs RPC.
+   - Batches preserve order. `nextBatch` takes from the front of the ready queue, `FetchBatch` returns slice order, and the collector writes a batch with one `PutBatch` in that order.
+3. **One consumer per partition.** Static assignment guarantees it, and in group mode generation fencing does. There are no competing consumers reordering a partition.
 
 Where order *can* break, and why that's acceptable:
 
-- **Nack requeue goes to the tail.** A Nacked batch is reinserted behind anything published since, so a redelivered sample arrives *after* newer samples of the same GPU. This is the classic head-of-line trade-off:
-  - **Strict FIFO** means a Nack must block the partition until the failed message succeeds. One poisoned or slow message stalls every GPU on that partition, which is head-of-line blocking; with a down API, the whole partition stops.
-  - **Requeue-to-tail** (this design) keeps the partition flowing and accepts reordering on retry.
-  - Malformed rows are Acked and dropped, never Nacked, so a poison message can't loop. Only transient store failures Nack, now with backoff.
+- **Redeliveries go to the front of the queue, in offset order.** That applies to a Nack, an expired visibility timeout, or a released member. A retried message is therefore not overtaken by newer messages from the same partition that haven't been delivered yet.
+  - **This changed.** The original channel-based queue requeued a Nack at the *tail*, behind newer messages, to avoid head-of-line blocking.
+  - **Why front-of-queue is now the better trade.** A message is only nacked on a *transient* store failure, which affects every message equally: if the api is down, nothing on the partition can succeed anyway. Malformed rows, the only kind of poison message here, are acked and dropped, never nacked, so they can't loop. Retrying the oldest message first therefore costs no throughput and keeps first-delivery order.
+  - **Where reordering can still happen.** A consumer that is slow rather than dead may outlive its visibility timeout, so its batch is redelivered while the original is still writing it. That produces a duplicate, and possibly a brief reorder, both absorbed by the store (next point). Raise `broker.visibilityTimeout` if batches routinely take that long.
 - **Out-of-order arrival is harmless at the store.**
   - `MemoryStore.Put` inserts by timestamp with binary search (`sort.Search`) and dedupes by `(uuid, metric, timestamp)`. A late or redelivered sample lands in its correct position, and queries and summaries always return time-ordered data regardless of arrival order.
   - The costs are performance, not correctness. An out-of-order insert costs O(retained) (17 µs vs 140 ns). And a sample older than the GPU's retention window is inserted and immediately evicted.
 - **Timestamps come from the source**, the streamer's `time.Now()` at publish, not from arrival. Ordering is therefore defined by event time, which is the correct notion for telemetry. Nothing downstream depends on arrival order.
 - **Changing `pipeline.partitions` re-hashes keys.** For a moment, a GPU's old samples (still buffered in partition A) and new ones (in partition B) are consumed in parallel. The store absorbs this, but it's why partition count should be fixed up front.
+- **A broker failover** (HA) restores every unacknowledged message on the new leader in offset order, then redelivers it. Messages a consumer had already written but not yet acked arrive again, as duplicates, which the store dedupes.
 
-**Conclusion:** strict, global FIFO is **not** needed, and would be harmful through head-of-line blocking. **Per-key ordering of first deliveries is provided** and is now provably correct at the offset level. Event-time ordering is enforced where it matters, at the store. If a future consumer needs strict per-key in-order processing even across retries (for example, computing deltas between consecutive samples at ingest), the right tool is *per-key* redelivery ordering: park a failed key's later messages in a per-key retry queue. Blocking the whole partition is the wrong tool.
+**Conclusion:** strict, global FIFO is **not** needed. **Per-key ordering of first deliveries is provided**, and is provably correct at the offset level. Retries keep that order because they go to the front of the partition. Event-time ordering is enforced where it matters, at the store. If a future consumer needs strict per-key in-order processing even across a slow consumer's redelivery (for example, computing deltas between consecutive samples at ingest), the right tool is *per-key* sequencing at the consumer: track the last offset applied per key, and drop or park anything older.

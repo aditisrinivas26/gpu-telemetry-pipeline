@@ -1,5 +1,10 @@
 # Kubernetes End-to-End Deployment Report
 
+> **Point-in-time report.** This describes the repository at commit `ceea783` (2026-12-16),
+> before the production pass (redelivery, consumer groups, HA, mTLS). Its
+> numbers and "known limitations" are for that commit; README.md describes
+> the current design.
+
 ## 1. Executive Summary
 
 **Status: PASS WITH ONE FINDING** (a real startup-ordering defect, found
