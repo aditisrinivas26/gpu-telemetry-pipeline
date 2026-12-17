@@ -16,11 +16,19 @@ jobs:
   unit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # go.mod's declared minimum (proves it really builds there) and the
+        # latest stable release, which is what the container images use.
+        go: [go.mod, stable]
+    name: unit (go ${{ matrix.go }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod   # the module's minimum Go version (1.23)
+          go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
+          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
           cache: false              # stdlib only: there is no go.sum to key a cache on
       - name: go mod tidy is a no-op (stdlib only)
         run: go mod tidy && git diff --exit-code go.mod
@@ -33,6 +41,7 @@ jobs:
       - name: build (version-stamped)
         run: make build && ./bin/api --version
       - name: OpenAPI spec is up to date
+        if: matrix.go == 'stable'
         run: make openapi && git diff --exit-code api/
 
   helm:

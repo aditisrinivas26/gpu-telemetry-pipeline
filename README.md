@@ -803,7 +803,7 @@ It enables:
 behaviour and its limits, scaling, metrics, upgrades, backup and a runbook.
 
 Every push runs CI (`.github/workflows/ci.yml`):
-- unit tests on Go 1.23;
+- unit tests on both `go.mod`'s minimum (Go 1.23) and the latest stable Go;
 - `make helm-check` (19 must-fail validations and 514 option combinations
   validated against a real API server);
 - end-to-end tests on a 3-node kind cluster with Calico
@@ -971,7 +971,7 @@ code on the first pass and needed a manual-style follow-up fix driven by
 test output, not a second guess.
 
 **Build/deployment env.** The Makefile, three Dockerfiles (multi-stage,
-`golang:1.23-alpine` build stage → `distroless/static-debian12:nonroot`
+`golang:1.23-alpine` build stage (since moved to `golang:1.27-alpine`: images are built with a supported, security-patched Go; `go.mod` keeps 1.23 as the minimum) → `distroless/static-debian12:nonroot`
 runtime), `docker-compose.yml`, and the Helm chart (broker/api Deployments,
 one range-generated single-replica Deployment per streamer/collector
 shard, `_helpers.tpl`, `values.yaml`, `NOTES.txt`) were all written
