@@ -288,7 +288,13 @@ func main() {
 		}
 		_, apiPortStr, _ := net.SplitHostPort(*listenAddr)
 		apiPort, _ := strconv.Atoi(apiPortStr)
-		elector, err := ha.NewLeaseElector(ha.Config{Name: *haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: *identity, Address: addr})
+		// Per-process identity plus eligibility: a restarted replica (whose
+		// WAL may be behind) must not reclaim leadership from a standby that
+		// holds every acknowledged write (see ha.Config.Eligible).
+		*identity = ha.ProcessIdentity(*identity)
+		var nodeRef atomic.Pointer[apiha.Node]
+		elector, err := ha.NewLeaseElector(ha.Config{Name: *haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: *identity, Address: addr,
+			Eligible: func(epoch int64) bool { n := nodeRef.Load(); return n != nil && n.SyncedEpoch() >= epoch }})
 		if err != nil {
 			slog.Error("ha setup failed", "err", err)
 			os.Exit(1)
@@ -299,6 +305,7 @@ func main() {
 			slog.Error("start replication failed", "err", err)
 			os.Exit(1)
 		}
+		nodeRef.Store(node)
 		writer = node
 		ready = func() bool { return !draining.Load() && node.Ready() }
 		reg.NewGaugeFunc("gpu_telemetry_api_leader", "1 if this replica is the write leader.", func() float64 { return b2f(node.Leading()) })

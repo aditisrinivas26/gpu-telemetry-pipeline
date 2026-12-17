@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -209,6 +210,7 @@ func runBroker(cfg brokerConfig, health *healthz.Server) {
 
 	var elector ha.Elector
 	var lease *ha.LeaseElector
+	var nodeRef atomic.Pointer[brokerha.Node]
 	var podIP string
 	var mqPort int
 	if cfg.haLease != "" {
@@ -219,7 +221,12 @@ func runBroker(cfg brokerConfig, health *healthz.Server) {
 		if addr == "" {
 			addr = net.JoinHostPort(podIP, port)
 		}
-		e, err := ha.NewLeaseElector(ha.Config{Name: cfg.haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: cfg.identity, Address: addr})
+		// Per-process identity plus eligibility: a restarted broker (empty
+		// in-memory queue) must not reclaim the lease from a standby that
+		// holds every unacknowledged message (see ha.Config.Eligible).
+		cfg.identity = ha.ProcessIdentity(cfg.identity)
+		e, err := ha.NewLeaseElector(ha.Config{Name: cfg.haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: cfg.identity, Address: addr,
+			Eligible: func(epoch int64) bool { n := nodeRef.Load(); return n != nil && n.SyncedEpoch() >= epoch }})
 		if err != nil {
 			log.Error("ha setup failed", "err", err)
 			os.Exit(1)
@@ -236,6 +243,7 @@ func runBroker(cfg brokerConfig, health *healthz.Server) {
 		log.Error("listen failed", "listen_addr", cfg.listenAddr, "err", err)
 		os.Exit(1)
 	}
+	nodeRef.Store(node)
 	broker := node.Broker()
 	log.Info("broker listening", "addr", node.Addr(), "topic", cfg.topic, "partitions", cfg.partitions, "buffer_size", cfg.bufferSize,
 		"visibility_timeout", cfg.visibility, "drain_timeout", cfg.drainTimeout, "ha", cfg.haLease != "", "tls", cfg.serverTLS != nil, "version", version.Version)

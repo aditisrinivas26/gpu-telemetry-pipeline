@@ -260,3 +260,72 @@ func TestReleaseHandsOverImmediately(t *testing.T) {
 		t.Fatalf("handover took %v despite release (lease is 30s)", time.Since(start))
 	}
 }
+
+// TestRestartedCandidateCannotStealFromSyncedStandby reproduces what was
+// observed on minikube: the leader's process restarts under the same pod
+// name. With per-process identities and eligibility, the restarted (empty)
+// process must not reclaim leadership; the standby holding a complete copy
+// takes over instead.
+func TestRestartedCandidateCannotStealFromSyncedStandby(t *testing.T) {
+	api := &fakeAPIServer{}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	var synced sync.Map // identity -> epoch it holds a copy of
+	mk := func(id string) *LeaseElector {
+		e := newCandidate(t, srv, id)
+		e.cfg.Eligible = func(epoch int64) bool { v, ok := synced.Load(id); return ok && v.(int64) >= epoch }
+		return e
+	}
+	first := mk(ProcessIdentity("api-0"))
+	ctx1, stop1 := context.WithCancel(context.Background())
+	go first.Run(ctx1, nil, nil)
+	waitUntil(t, 2*time.Second, first.IsLeader, "first never led")
+	epoch := first.Epoch()
+
+	standby := mk(ProcessIdentity("api-1"))
+	synced.Store(standby.cfg.Identity, epoch) // it replicated the leader's state
+	sctx, sstop := context.WithCancel(context.Background())
+	defer sstop()
+	go standby.Run(sctx, nil, nil)
+
+	stop1()                                   // the leader's process dies...
+	restarted := mk(ProcessIdentity("api-0")) // ...and restarts under the same pod name, empty
+	if PodOf(restarted.cfg.Identity) != "api-0" || restarted.cfg.Identity == first.cfg.Identity {
+		t.Fatal("process identity should keep the pod name but differ per process")
+	}
+	rctx, rstop := context.WithCancel(context.Background())
+	defer rstop()
+	go restarted.Run(rctx, nil, nil)
+
+	waitUntil(t, 5*time.Second, standby.IsLeader, "synced standby never took over")
+	time.Sleep(500 * time.Millisecond)
+	if restarted.IsLeader() {
+		t.Fatal("restarted empty process stole leadership from the synced standby")
+	}
+}
+
+// TestColdStartWithNoEligibleCandidate: if nobody holds an up-to-date copy
+// (everything restarted), someone still takes over after the cold-start
+// grace instead of the system staying leaderless forever.
+func TestColdStartWithNoEligibleCandidate(t *testing.T) {
+	api := &fakeAPIServer{}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	old := newCandidate(t, srv, "old")
+	octx, ostop := context.WithCancel(context.Background())
+	go old.Run(octx, nil, nil)
+	waitUntil(t, 2*time.Second, old.IsLeader, "old never led")
+	ostop()
+
+	fresh := newCandidate(t, srv, ProcessIdentity("fresh"))
+	fresh.cfg.Eligible = func(int64) bool { return false }
+	fresh.cfg.ColdStartAfter = 600 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	go fresh.Run(ctx, nil, nil)
+	waitUntil(t, 5*time.Second, fresh.IsLeader, "nobody ever took over a cold-started lease")
+	if d := time.Since(start); d < fresh.cfg.LeaseDuration+fresh.cfg.ColdStartAfter-200*time.Millisecond {
+		t.Fatalf("ineligible candidate took over after %v, before the cold-start grace", d)
+	}
+}

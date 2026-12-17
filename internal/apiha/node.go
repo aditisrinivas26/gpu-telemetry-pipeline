@@ -110,6 +110,18 @@ func (n *Node) Ready() bool {
 	return n.leading || (n.follower != nil && n.follower.Synced())
 }
 
+// SyncedEpoch is the leader epoch this replica last fully replicated from
+// (0 if never); used to decide whether it may take over.
+func (n *Node) SyncedEpoch() int64 {
+	n.mu.Lock()
+	f := n.follower
+	n.mu.Unlock()
+	if f == nil {
+		return 0
+	}
+	return f.SyncedEpoch()
+}
+
 // InSyncStandbys returns how many standbys replicate synchronously.
 func (n *Node) InSyncStandbys() int {
 	if l := n.currentLeader(); l != nil {

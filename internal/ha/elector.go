@@ -36,6 +36,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,19 @@ type Config struct {
 	RenewDeadline   time.Duration
 	RetryPeriod     time.Duration
 
+	// Eligible, if set, gates taking over an *expired* lease held by
+	// someone else: it is called with that lease's epoch (leaseTransitions)
+	// and should report whether this candidate holds a complete copy of the
+	// state as of that epoch. A candidate that just (re)started has no copy
+	// and must not grab leadership from a standby that does - otherwise a
+	// crashed-and-restarted broker (empty in-memory queue) would reclaim the
+	// lease and discard everything only the standby held.
+	Eligible func(epoch int64) bool
+	// ColdStartAfter: if an expired lease stays unclaimed this long (no
+	// eligible candidate exists - e.g. every replica restarted at once),
+	// any candidate may take it. Default 2 x LeaseDuration.
+	ColdStartAfter time.Duration
+
 	// API server access; zero values mean in-cluster defaults.
 	Host       string // e.g. https://10.96.0.1:443
 	Token      string
@@ -100,6 +114,7 @@ type LeaseElector struct {
 	observed    string    // last observed holder+renewTime
 	observedAt  time.Time // when observed last changed
 	lastRenewed time.Time
+	seenEpoch   int64 // leaseTransitions last observed
 }
 
 // NewLeaseElector validates cfg and fills defaults (15s/10s/2s timing,
@@ -131,6 +146,9 @@ func NewLeaseElector(cfg Config) (*LeaseElector, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.ColdStartAfter == 0 {
+		cfg.ColdStartAfter = 2 * cfg.LeaseDuration
+	}
 	if cfg.Host == "" {
 		h, p := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 		if h == "" {
@@ -149,7 +167,10 @@ func NewLeaseElector(cfg Config) (*LeaseElector, error) {
 }
 
 func (e *LeaseElector) IsLeader() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.leader }
-func (e *LeaseElector) Epoch() int64   { e.mu.Lock(); defer e.mu.Unlock(); return e.epoch }
+
+// SeenEpoch returns the lease's leaseTransitions as last observed.
+func (e *LeaseElector) SeenEpoch() int64 { e.mu.Lock(); defer e.mu.Unlock(); return e.seenEpoch }
+func (e *LeaseElector) Epoch() int64     { e.mu.Lock(); defer e.mu.Unlock(); return e.epoch }
 func (e *LeaseElector) Leader() (string, string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -345,12 +366,23 @@ func (e *LeaseElector) tryAcquireOrRenew(ctx context.Context, now time.Time) (in
 	holder := cur.Spec.HolderIdentity
 	e.observe(holder, cur.Metadata.Annotations[AddressAnnotation], cur.Spec.RenewTime, now)
 
+	e.mu.Lock()
+	e.seenEpoch = cur.Spec.LeaseTransitions
+	e.mu.Unlock()
 	if holder != e.cfg.Identity {
 		e.mu.Lock()
-		expired := holder == "" || now.Sub(e.observedAt) > e.cfg.LeaseDuration
+		unheldFor := now.Sub(e.observedAt) // the lease record hasn't changed for this long
 		e.mu.Unlock()
+		expired := holder == "" || unheldFor > e.cfg.LeaseDuration
 		if !expired {
 			return 0, false, nil
+		}
+		if e.cfg.Eligible != nil && !e.cfg.Eligible(cur.Spec.LeaseTransitions) {
+			if unheldFor < e.cfg.LeaseDuration+e.cfg.ColdStartAfter {
+				return 0, false, nil // leave it to a candidate that has the data
+			}
+			slog.Warn("taking over the lease without an up-to-date copy: no eligible candidate claimed it (cold start)",
+				"lease", e.cfg.Name, "identity", e.cfg.Identity, "unclaimed_for", unheldFor)
 		}
 		cur.Spec.LeaseTransitions++
 		cur.Spec.AcquireTime = nowStr
@@ -404,3 +436,22 @@ func (e *LeaseElector) Release(ctx context.Context) error {
 
 // Release is a no-op for Static.
 func (s *Static) Release(context.Context) error { return nil }
+
+// ProcessIdentity returns a candidate identity unique to this process:
+// "<pod>_<start nonce>". The pod name alone is not enough - a StatefulSet
+// pod keeps its name across restarts, and a container restarting in place
+// keeps its pod - so a restarted process would otherwise find the lease
+// "held by itself" and silently renew it, skipping both the expiry and the
+// eligibility check. Pod names cannot contain '_', so PodOf recovers the
+// pod name.
+func ProcessIdentity(pod string) string {
+	return pod + "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+// PodOf returns the pod-name part of a ProcessIdentity.
+func PodOf(identity string) string {
+	if i := strings.IndexByte(identity, '_'); i >= 0 {
+		return identity[:i]
+	}
+	return identity
+}

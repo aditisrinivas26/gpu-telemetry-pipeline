@@ -149,7 +149,8 @@ broker:
   # message. The broker Service is selector-less and the leader points its
   # EndpointSlice at itself, so clients reach only the leader (every healthy
   # pod stays Ready, so rollouts work); clients reconnect automatically on
-  # failover (~15s worst case, immediate on a graceful restart). Creates a
+  # failover (~25-30s measured on a crash: 15s lease expiry plus reconnect;
+  # immediate on a graceful restart). Creates a
   # ServiceAccount + Role (Leases, EndpointSlices) for
   # Leases.
   ha:

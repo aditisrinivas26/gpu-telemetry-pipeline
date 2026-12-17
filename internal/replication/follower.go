@@ -36,7 +36,16 @@ type Follower struct {
 	nextSeq  uint64
 	synced   bool
 	applied  uint64
+	// syncedEpoch is the leader epoch this follower last completed a full
+	// snapshot from. Unlike synced it survives the session ending (e.g.
+	// the leader dying): it is what makes this follower *eligible* to take
+	// over from that leader (ha.Config.Eligible).
+	syncedEpoch int64
 }
+
+// SyncedEpoch returns the leader epoch of the last completed snapshot (0 if
+// never synced).
+func (f *Follower) SyncedEpoch() int64 { f.mu.Lock(); defer f.mu.Unlock(); return f.syncedEpoch }
 
 // Synced reports whether the follower has completed a snapshot from the
 // current leader and is applying its log.
@@ -153,6 +162,7 @@ func (f *Follower) snapshot(ctx context.Context, c Caller) error {
 	}
 	f.mu.Lock()
 	f.synced = true
+	f.syncedEpoch = f.maxEpoch
 	f.mu.Unlock()
 	slog.Info("replication snapshot complete", "follower", f.ID)
 	if f.OnSynced != nil {

@@ -118,6 +118,18 @@ func (n *Node) InSyncStandbys() int {
 	return 0
 }
 
+// SyncedEpoch is the leader epoch this node last fully replicated from (0 if
+// never); used to decide whether it may take over (ha.Config.Eligible).
+func (n *Node) SyncedEpoch() int64 {
+	n.mu.Lock()
+	f := n.follower
+	n.mu.Unlock()
+	if f == nil {
+		return 0
+	}
+	return f.SyncedEpoch()
+}
+
 // StandbySynced reports whether this standby has a complete copy.
 func (n *Node) StandbySynced() bool {
 	n.mu.Lock()

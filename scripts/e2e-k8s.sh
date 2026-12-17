@@ -142,8 +142,10 @@ EOF
 }
 
 leader_of() { # component -> pod name of the current leader
-  local lease=${FULL}-$1
-  kubectl -n "$NS" get lease "$lease" -o jsonpath='{.spec.holderIdentity}'
+  # Holder identities are "<pod>_<process nonce>" (see ha.ProcessIdentity).
+  local lease=${FULL}-$1 holder
+  holder=$(kubectl -n "$NS" get lease "$lease" -o jsonpath='{.spec.holderIdentity}')
+  echo "${holder%%_*}"
 }
 
 # no_loss scrapes how many rows the streamers report as published, stops

@@ -739,26 +739,38 @@ make docker-build      # build the three container images (tagged VERSION and la
 make helm-check       # helm lint + 514 chart option combinations (needs a cluster for the schema check)
 ```
 
-`make test` runs every package's unit tests with the race detector (181
-top-level tests, zero race warnings as of this pass). Current per-package
-coverage (from a fresh clone; `internal/healthz` varies by about ±1% between
-runs because some of its paths are timing-dependent):
+`make test` runs every package's unit tests with the race detector (215
+top-level tests, zero race warnings as of this pass). Per-package coverage
+(`internal/healthz` varies by about ±1% between runs, because some of its
+paths are timing-dependent):
 
 | Package | Coverage |
 |---|---|
+| `internal/tlsutil` | 93.2% |
 | `internal/healthz` | 93.4% |
-| `internal/telemetry` | 92.9% |
-| `internal/apiserver` | 91.4% |
-| `internal/store` | 88.2% |
+| `internal/metrics` | 92.5% |
+| `internal/telemetry` | 91.2% |
+| `internal/apiserver` | 90.3% |
 | `internal/logging` | 87.9% |
-| `internal/collector` | 87.8% |
-| `internal/mq` | 87.0% |
+| `internal/store` | 87.5% |
 | `internal/oidc` | 86.1% |
+| `internal/apiha` | 83.3% |
+| `internal/collector` | 83.0% |
+| `internal/brokerha` | 81.5% |
+| `internal/mq` | 77.2% |
+| `internal/ha` | 73.0% |
+| `internal/replication` | 66.5% |
 | `cmd/loadgen` | 57.8% |
-| `cmd/api` | 50.0% |
-| `cmd/collector` | 26.7% |
-| `cmd/streamer` | 15.2% |
-| **total** | **74.1%** |
+| `cmd/api` | 29.7% |
+| `cmd/collector` | 19.8% |
+| `cmd/streamer` | 9.4% |
+| **total** | **70.2%** |
+
+The low `cmd/*` numbers are flag parsing and process wiring: HA and TLS
+setup, signal handling, the broker's EndpointSlice loop. That code is
+exercised by the live and CI end-to-end runs (`scripts/e2e-k8s.sh`) rather
+than unit tests; the logic it wires together lives in the `internal/*`
+packages above.
 
 The three `cmd/*` packages are thin flag-parsing `main` functions over
 already-tested internal packages; each now also has direct unit coverage
