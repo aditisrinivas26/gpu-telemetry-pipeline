@@ -151,6 +151,10 @@ func (s *server) getFleetSummary(w http.ResponseWriter, r *http.Request) {
 // the store is WAL-backed. It is not part of the documented public API and
 // deliberately carries no swag annotations so swag init excludes it.
 func (s *server) ingest(w http.ResponseWriter, r *http.Request) {
+	if s.ingestNeedsCert && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0) {
+		writeError(w, http.StatusUnauthorized, errors.New("ingest requires a verified client certificate (mutual TLS)"))
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBodyBytes)
 	// Pre-size from Content-Length (bounded by the limit) so a batch body
 	// is read into one allocation instead of io.ReadAll's repeated

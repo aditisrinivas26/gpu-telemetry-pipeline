@@ -94,6 +94,11 @@ func (pc *PartitionConsumer) Run(ctx context.Context) error {
 			if mq.IsConnectionLost(err) {
 				return err
 			}
+			if mq.IsNotAssigned(err) || mq.IsUnknownMember(err) {
+				// Consumer-group rebalance: this partition moved to another
+				// member. Stop; the group runner picks up the new assignment.
+				return ErrRevoked
+			}
 			pc.Log.Warn("fetch failed", "err", err)
 			if !sleepCtx(ctx, WriteBackoffMin) {
 				return nil
@@ -195,6 +200,10 @@ func (pc *PartitionConsumer) process(msgs []*mq.Message) bool {
 	pc.Stats.Batches.Add(1)
 	return ok
 }
+
+// ErrRevoked is returned by Run when its partition was reassigned away
+// from this consumer-group member.
+var ErrRevoked = errors.New("collector: partition reassigned")
 
 // LocalWriteRetries is how many extra store-write attempts a batch gets when
 // it can't be handed back to the broker. Bounded so a collector shutting

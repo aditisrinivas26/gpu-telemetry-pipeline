@@ -1,0 +1,23 @@
+{{- if and (not .Values.blueGreen.routerOnly) .Values.tls.enabled .Values.tls.certManager.enabled }}
+# The internal certificate every component mounts (requires cert-manager).
+# One cert, both usages, the fixed internal SAN that every client verifies.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-internal-tls
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "gpu-telemetry.tlsSecret" . }}
+  commonName: {{ .Values.tls.serverName }}
+  dnsNames:
+    - {{ .Values.tls.serverName }}
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: [server auth, client auth, digital signature]
+  issuerRef:
+    {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+{{- end }}

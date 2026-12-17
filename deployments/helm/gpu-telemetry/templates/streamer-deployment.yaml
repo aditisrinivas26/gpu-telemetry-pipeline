@@ -1,17 +1,11 @@
 {{/*
-Renders one single-replica Deployment per shard (streamer.replicaCount,
-1-10) instead of one Deployment scaled to N replicas, because each shard
-needs a distinct, stable --shard-index baked into its args: internal/
-telemetry.Shard hashes each row's Hostname to decide which shard streams
-it, so every shard must know its own index deterministically. Baking the
-index in at `helm template`/`helm install` time (rather than deriving it
-at runtime from a StatefulSet pod ordinal) means this chart has no
-dependency on any particular Kubernetes version's downward-API surface.
+streamer.source=csv: one single-replica Deployment per shard
+(streamer.replicaCount, 1-10), each with a distinct --shard-index baked in
+at render time (telemetry.Shard hashes each row's Hostname to pick its
+shard, so every shard must know its index deterministically).
 */}}
 {{- $fullname := include "gpu-telemetry.fullname" . }}
-{{- $cfgName := printf "%s-config" $fullname }}
-{{- $brokerSvc := printf "%s-broker" $fullname }}
-{{- if not .Values.blueGreen.routerOnly }}
+{{- if and (not .Values.blueGreen.routerOnly) (eq .Values.streamer.source "csv") }}
 {{- range $i := until (int .Values.streamer.replicaCount) }}
 ---
 apiVersion: apps/v1
@@ -33,25 +27,28 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
+        {{- include "gpu-telemetry.scrapeAnnotations" (list $ $.Values.streamer.healthPort "/metrics") | nindent 8 }}
       labels:
         {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: streamer
         app.kubernetes.io/shard: "{{ $i }}"
         {{- include "gpu-telemetry.slotLabel" $ | nindent 8 }}
     spec:
+      {{- include "gpu-telemetry.imagePullSecrets" $ | nindent 6 }}
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $.Values.streamer.terminationGracePeriodSeconds }}
       securityContext:
         {{- include "gpu-telemetry.podSecurityContext" (dict "root" $ "fsGroup" false) | nindent 8 }}
       containers:
         - name: streamer
-          image: "{{ include "gpu-telemetry.image" (dict "image" $.Values.streamer.image "global" $.Values.global) }}"
+          image: "{{ include "gpu-telemetry.imageFor" (list $ $.Values.streamer.image) }}"
           imagePullPolicy: {{ $.Values.streamer.image.pullPolicy }}
           envFrom:
             - configMapRef:
-                name: {{ $cfgName }}
+                name: {{ $fullname }}-config
           args:
             - --csv={{ $.Values.streamer.csvPath }}
-            - --broker-addr={{ $brokerSvc }}:$(BROKER_LISTEN_PORT)
+            - --broker-addr={{ $fullname }}-broker:$(BROKER_LISTEN_PORT)
             - --topic=$(TOPIC)
             - --interval=$(STREAM_INTERVAL)
             - --loop={{ $.Values.streamer.loop }}
@@ -61,22 +58,18 @@ spec:
             - --health-addr=:{{ $.Values.streamer.healthPort }}
             - --log-level=$(LOG_LEVEL)
             - --progress-interval=$(PROGRESS_INTERVAL)
+            {{- include "gpu-telemetry.tlsArgs" $ | nindent 12 }}
           securityContext:
             {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           ports:
             - name: health
               containerPort: {{ $.Values.streamer.healthPort }}
-          # readinessProbe (/healthz) and livenessProbe (/livez) are
-          # deliberately two different endpoints: cmd/streamer's /healthz
-          # readiness flag legitimately flips false whenever it loses and
-          # is gracefully reconnecting to the broker (not just at
-          # startup) - see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
-          # Entries 7-10. A livenessProbe on that same endpoint would make
-          # Kubernetes kill a perfectly healthy, correctly-retrying pod
-          # the moment a broker outage outlasts the probe's failure
-          # threshold. /livez instead reports on Beat()/StartSelfBeat
-          # activity - true forward progress, including "still retrying" -
-          # so it only trips on an actual hang.
+          {{- if $.Values.tls.enabled }}
+          volumeMounts:
+            {{- include "gpu-telemetry.tlsVolumeMount" $ | nindent 12 }}
+          {{- end }}
+          # Readiness flips false while reconnecting to the broker; liveness
+          # tracks forward progress, so a correctly-retrying pod isn't killed.
           readinessProbe:
             httpGet:
               path: /healthz
@@ -88,5 +81,9 @@ spec:
             initialDelaySeconds: 5
           resources:
             {{- toYaml $.Values.streamer.resources | nindent 12 }}
+      {{- if $.Values.tls.enabled }}
+      volumes:
+        {{- include "gpu-telemetry.tlsVolume" $ | nindent 8 }}
+      {{- end }}
 {{- end }}
 {{- end }}

@@ -1,0 +1,109 @@
+name: ci
+
+on:
+  push:
+    branches: [main, production-hardening]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod   # the module's minimum Go version (1.23)
+      - name: go mod tidy is a no-op (stdlib only)
+        run: go mod tidy && git diff --exit-code go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: go vet
+        run: go vet ./...
+      - name: tests (race detector)
+        run: make test
+      - name: build (version-stamped)
+        run: make build && ./bin/api --version
+      - name: OpenAPI spec is up to date
+        run: make openapi && git diff --exit-code api/
+
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: {version: v3.16.3}
+      - uses: helm/kind-action@v1
+        with: {cluster_name: helm-check}
+      - name: CRDs for optional kinds (cert-manager, Prometheus Operator, KEDA)
+        run: |
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.16.2/cert-manager.crds.yaml
+          kubectl apply --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.79.2/example/prometheus-operator-crd/monitoring.coreos.com_prometheusrules.yaml
+          kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.16.1/keda-2.16.1-crds.yaml
+      - name: helm lint, 19 must-fail validations, 514 combinations server-validated (CRD kinds included)
+        run: |
+          pip install pyyaml
+          helm lint --strict deployments/helm/gpu-telemetry
+          helm lint --strict deployments/helm/gpu-telemetry -f deployments/helm/gpu-telemetry/values-production.yaml --set tls.certManager.issuerRef.name=ca
+          python3 scripts/helm-matrix.py --crds
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [basic, production, soak]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: {version: v3.16.3}
+      - name: kind config (3 nodes, Calico instead of kindnet so NetworkPolicy is enforced)
+        run: |
+          cat > kind.yaml <<'K'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            podSubnet: 192.168.0.0/16
+          nodes:
+            - role: control-plane
+            - role: worker
+            - role: worker
+          K
+      - uses: helm/kind-action@v1
+        with: {cluster_name: e2e, config: kind.yaml, wait: 0s}
+      - name: Calico
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml
+          kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+          kubectl wait --for=condition=Ready nodes --all --timeout=300s
+      - name: cert-manager
+        run: |
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.16.2/cert-manager.yaml
+          kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout=300s
+      - name: build images and load them into kind
+        run: |
+          make docker-build
+          v=$(cat VERSION)
+          kind load docker-image --name e2e gpu-telemetry-streamer:$v gpu-telemetry-collector:$v gpu-telemetry-api:$v
+          docker pull curlimages/curl:8.11.1 && kind load docker-image --name e2e curlimages/curl:8.11.1
+      - name: e2e ${{ matrix.scenario }}
+        run: |
+          if [ "${{ matrix.scenario }}" = soak ]; then scripts/e2e-k8s.sh soak 10; else scripts/e2e-k8s.sh ${{ matrix.scenario }}; fi
+      - name: diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          for ns in $(kubectl get ns -o name | grep gpu-e2e | cut -d/ -f2); do
+            kubectl -n $ns get events --sort-by=.lastTimestamp | tail -40
+            for p in $(kubectl -n $ns get pods -o name); do echo "--- $p"; kubectl -n $ns logs $p --all-containers --tail=40 || true; done
+          done

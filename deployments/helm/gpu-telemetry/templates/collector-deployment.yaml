@@ -1,16 +1,10 @@
 {{/*
-Renders one single-replica Deployment per shard (collector.replicaCount,
-1-10) for the same reason as streamer-deployment.yaml: each shard needs a
-distinct, stable --shard-index baked into its args so internal/mq.
-AssignPartitions gives it a disjoint slice of the broker topic's
-partitions, with the index known at render time rather than derived from
-a StatefulSet pod ordinal at runtime.
+collector.mode=static: one single-replica Deployment per shard
+(collector.replicaCount, 1-10), each with a distinct --shard-index so
+mq.AssignPartitions gives it a disjoint slice of partitions.
 */}}
 {{- $fullname := include "gpu-telemetry.fullname" . }}
-{{- $cfgName := printf "%s-config" $fullname }}
-{{- $brokerSvc := printf "%s-broker" $fullname }}
-{{- $apiSvc := printf "%s-api" $fullname }}
-{{- if not .Values.blueGreen.routerOnly }}
+{{- if and (not .Values.blueGreen.routerOnly) (eq .Values.collector.mode "static") }}
 {{- range $i := until (int .Values.collector.replicaCount) }}
 ---
 apiVersion: apps/v1
@@ -29,65 +23,6 @@ spec:
       app.kubernetes.io/component: collector
       app.kubernetes.io/shard: "{{ $i }}"
   template:
-    metadata:
-      annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
-      labels:
-        {{- include "gpu-telemetry.selectorLabels" $ | nindent 8 }}
-        app.kubernetes.io/component: collector
-        app.kubernetes.io/shard: "{{ $i }}"
-        {{- include "gpu-telemetry.slotLabel" $ | nindent 8 }}
-    spec:
-      terminationGracePeriodSeconds: {{ $.Values.collector.terminationGracePeriodSeconds }}
-      securityContext:
-        {{- include "gpu-telemetry.podSecurityContext" (dict "root" $ "fsGroup" false) | nindent 8 }}
-      containers:
-        - name: collector
-          image: "{{ include "gpu-telemetry.image" (dict "image" $.Values.collector.image "global" $.Values.global) }}"
-          imagePullPolicy: {{ $.Values.collector.image.pullPolicy }}
-          envFrom:
-            - configMapRef:
-                name: {{ $cfgName }}
-          args:
-            - --role=collector
-            - --broker-addr={{ $brokerSvc }}:$(BROKER_LISTEN_PORT)
-            - --api-addr=http://{{ $apiSvc }}:$(API_PORT)
-            - --topic=$(TOPIC)
-            - --partitions=$(PARTITIONS)
-            - --buffer-size=$(BUFFER_SIZE)
-            - --shard-index={{ $i }}
-            - --shard-count={{ $.Values.collector.replicaCount }}
-            - --collector-id={{ $fullname }}-collector-{{ $i }}
-            - --health-addr=:{{ $.Values.collector.healthPort }}
-            - --log-level=$(LOG_LEVEL)
-            - --progress-interval=$(PROGRESS_INTERVAL)
-            - --batch-size={{ $.Values.collector.batchSize }}
-          securityContext:
-            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
-          ports:
-            - name: health
-              containerPort: {{ $.Values.collector.healthPort }}
-          # readinessProbe (/healthz) and livenessProbe (/livez) are
-          # deliberately two different endpoints: cmd/collector's /healthz
-          # readiness flag legitimately flips false whenever it loses and
-          # is gracefully reconnecting to the broker (not just at
-          # startup) - see docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md
-          # Entries 7-10. A livenessProbe on that same endpoint would make
-          # Kubernetes kill a perfectly healthy, correctly-retrying pod
-          # the moment a broker outage outlasts the probe's failure
-          # threshold. /livez instead reports on Beat()/StartSelfBeat
-          # activity - true forward progress, including "still retrying" -
-          # so it only trips on an actual hang.
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-          livenessProbe:
-            httpGet:
-              path: /livez
-              port: health
-            initialDelaySeconds: 5
-          resources:
-            {{- toYaml $.Values.collector.resources | nindent 12 }}
+    {{- include "gpu-telemetry.collectorPod" (dict "root" $ "name" (printf "%s-collector-%d" $fullname $i) "shard" (toString $i) "args" (list (printf "--shard-index=%d" $i) (printf "--shard-count=%d" (int $.Values.collector.replicaCount)))) | nindent 4 }}
 {{- end }}
 {{- end }}

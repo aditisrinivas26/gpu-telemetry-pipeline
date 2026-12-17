@@ -1,0 +1,62 @@
+{{- if and (not .Values.blueGreen.routerOnly) .Values.api.ha.enabled }}
+# api.ha.enabled: replicaCount api replicas, each with its own WAL volume
+# (volumeClaimTemplates - one writer per WAL, as before). One elected leader
+# accepts writes and replicates them synchronously; every replica serves
+# reads; standbys forward writes to the leader (see internal/apiha).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-api
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.api.replicaCount }}
+  serviceName: {{ include "gpu-telemetry.fullname" . }}-api-headless
+  # Replicas are independent (each syncs from the leader), so start them
+  # together rather than one by one.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    {{- include "gpu-telemetry.apiPod" . | nindent 4 }}
+  {{- if .Values.api.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "gpu-telemetry.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: api
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if .Values.api.persistence.storageClassName }}
+        storageClassName: {{ .Values.api.persistence.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.api.persistence.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-api-headless
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "gpu-telemetry.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: {{ .Values.api.port }}
+      targetPort: http
+    - name: replication
+      port: {{ .Values.api.ha.replicationPort }}
+      targetPort: replication
+{{- end }}

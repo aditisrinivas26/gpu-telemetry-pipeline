@@ -6,6 +6,40 @@
 # the full workflow (build, tag, push, then --set this value).
 global:
   imageRegistry: ""
+  # Secrets for pulling images from a private registry, e.g.
+  #   - name: regcred      (kubectl create secret docker-registry regcred ...)
+  imagePullSecrets: []
+
+# Internal TLS for every hop: streamer/collector <-> broker (mutual TLS,
+# required), broker standby -> leader, collector -> api ingest (the ingest
+# endpoint then *requires* a verified client certificate - it is no longer
+# protected only by NetworkPolicy), api standby -> api leader, and Envoy ->
+# api. One certificate (and CA) is mounted into every pod; it must carry
+# serverName as a DNS SAN and allow both server and client auth. Either
+# point secretName at an existing kubernetes.io/tls Secret with ca.crt, or
+# set certManager.enabled to have cert-manager issue it.
+tls:
+  enabled: false
+  secretName: ""
+  serverName: gpu-telemetry.internal
+  certManager:
+    enabled: false
+    issuerRef:
+      kind: ClusterIssuer
+      name: ""
+    duration: 2160h    # 90 days
+    renewBefore: 360h  # 15 days
+
+# Prometheus integration. Every component serves /metrics (broker,
+# collectors and streamers on their health port, the api on its app port);
+# podAnnotations adds the conventional prometheus.io/* scrape annotations.
+# prometheusRule renders alerting rules for the Prometheus Operator
+# (requires its PrometheusRule CRD).
+metrics:
+  podAnnotations: true
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 # Pipeline-wide settings, rendered into a ConfigMap (templates/configmap.yaml)
 # and consumed by every component via envFrom + Kubernetes' native $(VAR)
@@ -105,6 +139,20 @@ broker:
   # terminationGracePeriodSeconds - the chart's render fails otherwise.
   drainTimeoutSeconds: 15
   terminationGracePeriodSeconds: 30
+  # A delivered message not acked within this long is redelivered (the
+  # consumer crashed or hung). Must exceed a collector's worst-case batch
+  # time (5s write + 3 local retries ~ 20s).
+  visibilityTimeout: 30s
+  # Leader/standby HA: replicas >= 2 broker pods elect a leader through a
+  # Kubernetes Lease; the leader replicates every publish to the standby
+  # *before* acknowledging it, so a leader crash loses no acknowledged
+  # message. Only the leader passes readiness, so the broker Service routes
+  # to it; clients reconnect automatically on failover (~15s worst case,
+  # immediate on a graceful restart). Creates a ServiceAccount + Role for
+  # Leases.
+  ha:
+    enabled: false
+    replicas: 2
   resources:
     requests:
       cpu: 100m
@@ -120,6 +168,18 @@ broker:
 # streams a disjoint, deterministic (hashed-by-hostname) slice of the CSV
 # with no coordination needed at runtime.
 streamer:
+  # csv: replay the sample CSV baked into the image (one Deployment per
+  # shard, replicaCount 1-10). dcgm: scrape a real NVIDIA dcgm-exporter on
+  # every node, as a DaemonSet (replicaCount is ignored; one per node).
+  source: csv
+  dcgm:
+    # Reached via the node's IP (dcgm-exporter usually runs as a DaemonSet
+    # with hostPort 9400 or hostNetwork).
+    port: 9400
+    path: /metrics
+    scrapeInterval: 10s
+    nodeSelector: {}   # e.g. nvidia.com/gpu.present: "true"
+    tolerations: []
   replicaCount: 3
   csvPath: /data/dcgm_metrics_20261216_current_date.csv
   loop: true
@@ -128,7 +188,7 @@ streamer:
   terminationGracePeriodSeconds: 15
   image:
     repository: gpu-telemetry-streamer
-    tag: latest
+    tag: ""   # empty = the chart's appVersion
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -142,6 +202,27 @@ streamer:
 # API gateway's ingest endpoint. replicaCount can be scaled from 1-10, same
 # one-Deployment-per-shard approach as the streamer.
 collector:
+  # static: one Deployment per shard with --shard-index baked in (1-10).
+  # group: one Deployment of replicaCount collectors in a broker-managed
+  #   consumer group - the broker assigns partitions and rebalances when
+  #   collectors come and go (including crashes), so the Deployment can be
+  #   scaled freely (by hand, by the HPA below, or by KEDA on queue depth).
+  #   replicaCount (and autoscaling.maxReplicas) can't usefully exceed
+  #   pipeline.partitions.
+  mode: static
+  sessionTimeout: 15s
+  autoscaling:
+    enabled: false        # group mode only
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    # KEDA ScaledObject on broker queue depth instead of an HPA on CPU
+    # (requires KEDA and Prometheus scraping the broker).
+    keda:
+      enabled: false
+      prometheusServerAddress: http://prometheus-operated.monitoring:9090
+      # Target buffered messages per collector replica.
+      bufferedPerReplica: 1000
   replicaCount: 3
   healthPort: 8081
   # Max messages fetched, written to the api (one POST, one fsync) and
@@ -154,7 +235,7 @@ collector:
   terminationGracePeriodSeconds: 30
   image:
     repository: gpu-telemetry-collector
-    tag: latest
+    tag: ""   # empty = the chart's appVersion
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -168,7 +249,14 @@ collector:
 # It is not horizontally scaled in this exercise (the in-memory store lives
 # in a single process) - see README "Known limitations".
 api:
+  # Without ha: exactly 1 (a Deployment). With ha.enabled: a StatefulSet of
+  # replicaCount (>= 2) replicas, each with its own WAL volume; one elected
+  # leader accepts writes and replicates them synchronously, every replica
+  # serves reads, standbys forward writes to the leader.
   replicaCount: 1
+  ha:
+    enabled: false
+    replicationPort: 8090
   port: 8080
   # Graceful shutdown on SIGTERM: fail /healthz and keep serving for
   # drainDelaySeconds (so the pod leaves the Service's endpoints before
@@ -289,7 +377,7 @@ api:
     type: ClusterIP
   image:
     repository: gpu-telemetry-api
-    tag: latest
+    tag: ""   # empty = the chart's appVersion
     pullPolicy: IfNotPresent
   # The api must not count as "live" until the WAL replay finishes: it only
   # starts listening afterwards, and replaying a full retention window takes

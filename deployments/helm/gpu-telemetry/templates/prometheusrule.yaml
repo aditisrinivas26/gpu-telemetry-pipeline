@@ -1,0 +1,69 @@
+{{- if and (not .Values.blueGreen.routerOnly) .Values.metrics.prometheusRule.enabled }}
+{{- $ns := .Release.Namespace }}
+# Alerts on the pipeline's own metrics (requires the Prometheus Operator's
+# PrometheusRule CRD). Thresholds are starting points; tune per fleet.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: gpu-telemetry
+      rules:
+        - alert: GPUTelemetryBrokerNoLeader
+          expr: sum(gpu_telemetry_broker_leader{namespace="{{ $ns }}"}) < 1
+          for: 1m
+          labels: {severity: critical}
+          annotations:
+            summary: No broker is serving clients - telemetry is not being ingested.
+        {{- if .Values.broker.ha.enabled }}
+        - alert: GPUTelemetryBrokerStandbyNotInSync
+          expr: max(gpu_telemetry_broker_in_sync_standbys{namespace="{{ $ns }}"}) < 1
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: The broker leader has no in-sync standby; a leader failure would lose buffered messages.
+        {{- end }}
+        - alert: GPUTelemetryQueueBacklog
+          expr: sum(gpu_telemetry_mq_buffered_messages{namespace="{{ $ns }}"}) / sum(gpu_telemetry_mq_capacity_messages{namespace="{{ $ns }}"}) > 0.8
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: Broker partitions are over 80% full; collectors are not keeping up (scale collectors, or check the api).
+        - alert: GPUTelemetryRedeliveries
+          expr: sum(rate(gpu_telemetry_mq_redelivered_total{namespace="{{ $ns }}"}[10m])) > 0
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: Messages are being redelivered after visibility timeouts - collectors crashing or too slow.
+        - alert: GPUTelemetryCollectorLostEntries
+          expr: sum(increase(gpu_telemetry_collector_lost_total{namespace="{{ $ns }}"}[15m])) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: Collectors dropped entries after both the api write and the broker requeue failed.
+        - alert: GPUTelemetryAPIWriteErrors
+          expr: sum(rate(gpu_telemetry_collector_write_errors_total{namespace="{{ $ns }}"}[5m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: Collector writes to the api are failing (being retried).
+        - alert: GPUTelemetryAPIUnavailable
+          expr: sum(up{namespace="{{ $ns }}", job=~".*api.*"}) < 1 or sum(rate(gpu_telemetry_api_http_requests_total{namespace="{{ $ns }}",code=~"5.."}[5m])) > 1
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: The api is down or returning server errors.
+        {{- if .Values.api.ha.enabled }}
+        - alert: GPUTelemetryAPIStandbyNotInSync
+          expr: max(gpu_telemetry_api_in_sync_standbys{namespace="{{ $ns }}"}) < 1
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: The api leader has no in-sync standby; a leader failure would make writes unavailable until it restarts.
+        {{- end }}
+{{- end }}

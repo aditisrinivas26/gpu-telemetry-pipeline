@@ -1,0 +1,60 @@
+# Production overlay: install with
+#   helm install gpu-telemetry deployments/helm/gpu-telemetry \
+#     -f deployments/helm/gpu-telemetry/values-production.yaml \
+#     --set tls.certManager.issuerRef.name=<your-issuer> \
+#     --set global.imageRegistry=<registry>
+# Everything here is opt-in in values.yaml (whose defaults are the simple
+# single-node demo the README walks through). See docs/PRODUCTION.md.
+global:
+  imageRegistry: ""
+pipeline:
+  partitions: 32
+  bufferSize: 2048
+tls:
+  enabled: true
+  certManager:
+    enabled: true
+    issuerRef:
+      kind: ClusterIssuer
+      name: ""          # set to your issuer
+networkPolicy:
+  enabled: true
+metrics:
+  prometheusRule:
+    enabled: true
+broker:
+  ha:
+    enabled: true
+    replicas: 2
+  resources:
+    requests: {cpu: 500m, memory: 512Mi}
+    limits: {cpu: "2", memory: 2Gi}
+streamer:
+  source: dcgm
+  dcgm:
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+collector:
+  mode: group
+  batchSize: 500
+  replicaCount: 4
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+  resources:
+    requests: {cpu: 250m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+api:
+  replicaCount: 3
+  ha:
+    enabled: true
+  persistence:
+    enabled: true
+    size: 20Gi
+    compactInterval: 10m
+  resources:
+    requests: {cpu: 500m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 3Gi}
+  auth:
+    enabled: true

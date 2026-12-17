@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"gputelemetry/internal/metrics"
 	"gputelemetry/internal/oidc"
 	"gputelemetry/internal/store"
 )
@@ -249,4 +250,34 @@ func mustTime(t *testing.T, s string) time.Time {
 		t.Fatal(err)
 	}
 	return ts
+}
+
+func TestMetricsAndRequestID(t *testing.T) {
+	s := store.NewMemoryStore()
+	reg := metrics.New()
+	h := New(s, s, "", WithMetrics(reg))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/gpus/abc/telemetry", nil)
+	req.Header.Set("X-Request-ID", "trace-123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("X-Request-ID") != "trace-123" {
+		t.Fatal("incoming request id not echoed")
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/gpus", nil))
+	if len(rec.Header().Get("X-Request-ID")) != 16 {
+		t.Fatal("request id not generated")
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`gpu_telemetry_api_http_requests_total{route="GET /api/v1/gpus/{id}/telemetry",code="404"} 1`,
+		`gpu_telemetry_api_http_requests_total{route="GET /api/v1/gpus",code="200"} 1`,
+		`gpu_telemetry_api_http_request_duration_seconds_count{route="GET /api/v1/gpus"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in\n%s", want, body)
+		}
+	}
 }

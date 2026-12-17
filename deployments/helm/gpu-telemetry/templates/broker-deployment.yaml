@@ -1,10 +1,10 @@
-# The broker is not named in the project's component list (streamer,
-# collector, api) - it's the collector binary running with --role=broker,
-# hosting the custom MQ the other two connect to (see README
-# "Architecture"). It's a single-replica Deployment: it holds the only copy
-# of in-flight, not-yet-acked messages, so running two would split that
-# state, not replicate it.
 {{- if not .Values.blueGreen.routerOnly }}
+{{- $ha := .Values.broker.ha.enabled }}
+# The broker is the collector binary with --role=broker, hosting the custom
+# MQ. Standalone (default): one replica, Recreate. With broker.ha.enabled:
+# ha.replicas pods elect a leader through a Lease; the leader replicates to
+# the standby synchronously, and only the leader passes readiness, so the
+# broker Service routes to it (see internal/brokerha).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,9 +13,18 @@ metadata:
     {{- include "gpu-telemetry.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
 spec:
-  replicas: 1
+  replicas: {{ if $ha }}{{ .Values.broker.ha.replicas }}{{ else }}1{{ end }}
   strategy:
-    type: Recreate # never run two at once; see rationale above
+    {{- if $ha }}
+    # One pod at a time, never zero: the remaining pod holds (or takes
+    # over) leadership while the other restarts.
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+    {{- else }}
+    type: Recreate # a single in-memory queue: never two at once
+    {{- end }}
   selector:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
@@ -23,29 +32,48 @@ spec:
   template:
     metadata:
       annotations:
-        # Forces a rollout whenever the ConfigMap's contents change - envFrom
-        # doesn't reload on its own, so without this a `helm upgrade` that
-        # only changes e.g. pipeline.interval would silently not take
-        # effect until something else (a pod restart) happened to apply it.
+        # Roll the pod when the shared ConfigMap changes (envFrom doesn't
+        # reload on its own).
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- include "gpu-telemetry.scrapeAnnotations" (list . .Values.broker.healthPort "/metrics") | nindent 8 }}
       labels:
         {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: broker
         {{- include "gpu-telemetry.slotLabel" . | nindent 8 }}
     spec:
-      # Graceful drain on SIGTERM (cmd/collector --drain-timeout): stop
-      # accepting publishes, let collectors empty the buffers, then exit.
-      # The grace period must outlast the drain (enforced at render time).
+      {{- include "gpu-telemetry.imagePullSecrets" . | nindent 6 }}
+      {{- if $ha }}
+      serviceAccountName: {{ include "gpu-telemetry.serviceAccountName" . }}
+      # Leader and standby on different nodes, or a node failure takes both.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "gpu-telemetry.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: broker
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
+      # Graceful drain on SIGTERM (--drain-timeout): stop accepting
+      # publishes, wait for every message to be delivered and acked, exit.
       terminationGracePeriodSeconds: {{ .Values.broker.terminationGracePeriodSeconds }}
       securityContext:
         {{- include "gpu-telemetry.podSecurityContext" (dict "root" . "fsGroup" false) | nindent 8 }}
       containers:
         - name: broker
-          image: "{{ include "gpu-telemetry.image" (dict "image" .Values.collector.image "global" .Values.global) }}"
+          image: "{{ include "gpu-telemetry.imageFor" (list . .Values.collector.image) }}"
           imagePullPolicy: {{ .Values.collector.image.pullPolicy }}
           envFrom:
             - configMapRef:
                 name: {{ include "gpu-telemetry.fullname" . }}-config
+          {{- if $ha }}
+          env:
+            {{- include "gpu-telemetry.podIdentityEnv" . | nindent 12 }}
+          {{- end }}
           args:
             - --role=broker
             - --listen-addr=:$(BROKER_LISTEN_PORT)
@@ -54,8 +82,14 @@ spec:
             - --buffer-size=$(BUFFER_SIZE)
             - --health-addr=:{{ .Values.broker.healthPort }}
             - --drain-timeout={{ .Values.broker.drainTimeoutSeconds }}s
+            - --visibility-timeout={{ .Values.broker.visibilityTimeout }}
             - --log-level=$(LOG_LEVEL)
             - --progress-interval=$(PROGRESS_INTERVAL)
+            {{- if $ha }}
+            - --ha-lease={{ include "gpu-telemetry.fullname" . }}-broker
+            - --collector-id=$(POD_NAME)
+            {{- end }}
+            {{- include "gpu-telemetry.tlsArgs" . | nindent 12 }}
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           ports:
@@ -63,26 +97,19 @@ spec:
               containerPort: {{ .Values.broker.listenPort }}
             - name: health
               containerPort: {{ .Values.broker.healthPort }}
+          {{- if .Values.tls.enabled }}
+          volumeMounts:
+            {{- include "gpu-telemetry.tlsVolumeMount" . | nindent 12 }}
+          {{- end }}
           # readinessProbe (/healthz) and livenessProbe (/livez) are
-          # deliberately two different endpoints, not the same one twice:
-          # internal/healthz's ready/not-ready flag is the same signal
-          # whether the process is still starting up or (for collector/
-          # streamer, which share this binary) has lost and is gracefully
-          # reconnecting to a dependency - neither means the process is
-          # broken and needs killing, which is what livenessProbe is for.
-          # Pointing livenessProbe at /healthz too would make Kubernetes
-          # restart a perfectly healthy pod that's correctly retrying, the
-          # moment a transient outage outlasts the probe's failure
-          # threshold - the opposite of the graceful-reconnect behavior
-          # cmd/collector and cmd/streamer implement (see
-          # docs/K8S_E2E_REPORT_2.md and PROMPTS_LOG.md Entries 7-10).
-          # /livez instead reports on Beat()/StartSelfBeat activity - true
-          # forward progress, including "still retrying" - so it only
-          # trips on an actual hang (see internal/healthz's doc comments).
+          # deliberately different endpoints: readiness means "serving
+          # clients" (false while draining, and on an HA standby), liveness
+          # means "making forward progress" (see internal/healthz).
           readinessProbe:
             httpGet:
               path: /healthz
               port: health
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /livez
@@ -90,4 +117,8 @@ spec:
             initialDelaySeconds: 5
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}
+      {{- if .Values.tls.enabled }}
+      volumes:
+        {{- include "gpu-telemetry.tlsVolume" . | nindent 8 }}
+      {{- end }}
 {{- end }}

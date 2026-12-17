@@ -85,7 +85,7 @@ func BenchmarkInProcessParallel10Partitions(b *testing.B) {
 					return
 				}
 				consumed.Add(int64(len(batch)))
-				c.AckN(len(batch))
+				c.AckBatch(batch)
 			}
 		}()
 	}
@@ -134,7 +134,7 @@ func drainLocally(b *testing.B, br *Broker, topic string, partitions int) func()
 				if err != nil {
 					return
 				}
-				c.AckN(len(batch))
+				c.AckBatch(batch)
 			}
 		}()
 	}

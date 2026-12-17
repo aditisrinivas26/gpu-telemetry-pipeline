@@ -1,6 +1,7 @@
 package mq
 
 import (
+	"crypto/tls"
 	"net"
 	"net/rpc"
 	"sync"
@@ -25,20 +26,53 @@ type Server struct {
 	closed    chan struct{}
 }
 
+// ServerOptions configures ListenWith.
+type ServerOptions struct {
+	DefaultPartitions int
+	DefaultBufferSize int
+	// Gate gates client RPCs on leadership and waits for replication; the
+	// zero value serves everything (a standalone broker).
+	Gate Gate
+	// TLS, if non-nil, serves TLS (set ClientAuth to require client
+	// certificates for mutual TLS).
+	TLS *tls.Config
+	// Extra registers additional RPC services on the same listener, by
+	// name (e.g. the replication service a standby pulls from).
+	Extra map[string]any
+}
+
 // Listen starts accepting connections on addr (e.g. ":9090") and serving RPC
-// calls against broker. Accepts run in a single background goroutine that
-// Close() joins, so Close leaves no goroutines behind.
+// calls against broker, with no TLS and no replication. Accepts run in a
+// single background goroutine that Close() joins.
 func Listen(addr string, broker *Broker, defaultPartitions, defaultBufferSize int) (*Server, error) {
-	ln, err := net.Listen("tcp", addr)
+	return ListenWith(addr, broker, ServerOptions{DefaultPartitions: defaultPartitions, DefaultBufferSize: defaultBufferSize})
+}
+
+// ListenWith is Listen with options.
+func ListenWith(addr string, broker *Broker, opts ServerOptions) (*Server, error) {
+	var ln net.Listener
+	var err error
+	if opts.TLS != nil {
+		ln, err = tls.Listen("tcp", addr, opts.TLS)
+	} else {
+		ln, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	rpcServer := rpc.NewServer()
-	service := NewBrokerService(broker, defaultPartitions, defaultBufferSize)
+	service := NewBrokerService(broker, opts.DefaultPartitions, opts.DefaultBufferSize)
+	service.gate = opts.Gate
 	if err := rpcServer.RegisterName("Broker", service); err != nil {
 		_ = ln.Close()
 		return nil, err
+	}
+	for name, svc := range opts.Extra {
+		if err := rpcServer.RegisterName(name, svc); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
 	}
 
 	s := &Server{

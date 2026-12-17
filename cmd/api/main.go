@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,15 +26,21 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"gputelemetry/internal/apiha"
 	"gputelemetry/internal/apiserver"
+	"gputelemetry/internal/ha"
 	"gputelemetry/internal/logging"
+	"gputelemetry/internal/metrics"
 	"gputelemetry/internal/oidc"
 	"gputelemetry/internal/store"
+	"gputelemetry/internal/tlsutil"
+	"gputelemetry/internal/version"
 )
 
 type nopCloser struct{}
@@ -70,10 +77,25 @@ func (f closerFunc) Close() error { return f() }
 //
 // opts are passed through to apiserver.New (readiness hook, bearer auth).
 func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string, walCompactInterval time.Duration, opts ...apiserver.Option) (*http.Server, io.Closer, error) {
-	var st interface {
-		store.Reader
-		store.Writer
+	st, closer, err := buildStore(maxSamplesPerGPU, walPath, walCompactInterval)
+	if err != nil {
+		return nil, nil, err
 	}
+	return newHTTPServer(listenAddr, apiserver.New(st, st, apiKey, opts...)), closer, nil
+}
+
+// apiStore is what cmd/api needs from its store: reads, batched writes,
+// paging (for replication snapshots) and counts (for metrics).
+type apiStore interface {
+	store.Reader
+	store.BatchWriter
+	Page(cursor string, max int) ([]store.Entry, string, bool)
+	Counts() (gpus, entries int)
+}
+
+// buildStore opens the in-memory or WAL-backed store (see buildServer).
+func buildStore(maxSamplesPerGPU int, walPath string, walCompactInterval time.Duration) (apiStore, io.Closer, error) {
+	var st apiStore
 	var closer io.Closer = nopCloser{}
 
 	if walPath == "" {
@@ -115,7 +137,10 @@ func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string
 		}
 	}
 
-	handler := apiserver.New(st, st, apiKey, opts...)
+	return st, closer, nil
+}
+
+func newHTTPServer(listenAddr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              listenAddr,
 		Handler:           handler,
@@ -123,7 +148,7 @@ func buildServer(listenAddr string, maxSamplesPerGPU int, walPath, apiKey string
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
-	}, closer, nil
+	}
 }
 
 // serve runs srv on ln until ctx is done, then shuts down gracefully, in
@@ -196,7 +221,7 @@ func main() {
 	listenAddr := flag.String("addr", ":8080", "address the API server listens on")
 	maxSamplesPerGPU := flag.Int("max-samples-per-gpu", store.DefaultMaxSamplesPerGPU, "cap on retained samples per GPU; oldest are evicted beyond this (<=0 means unbounded)")
 	walPath := flag.String("wal-path", "", "if set, durably persist every ingested entry to this file and replay it on startup, so telemetry survives a restart (requires a writable, persistent path, e.g. a mounted PVC - see deployments/helm)")
-	walCompactInterval := flag.Duration("wal-compact-interval", 0, "if --wal-path is set and this is > 0, additionally rewrite the WAL down to its currently-retained entries on this interval (on top of the one-time compaction already done after replay), bounding its growth for a process that runs a long time between restarts; <= 0 (the default) means only that one-time compaction happens")
+	walCompactInterval := flag.Duration("wal-compact-interval", 0, "if --wal-path is set and this is > 0, additionally rewrite the WAL down to its currently-retained entries on this interval (on top of the one-time compaction already done after replay); <= 0 (the default) means only that one-time compaction happens")
 	apiKey := flag.String("api-key", "", "if set, require a matching X-API-Key header on the public query endpoints (not the internal ingest endpoint - see deployments/helm's api.auth)")
 	logLevel := flag.String("log-level", "info", logging.FlagUsage)
 	drainDelay := flag.Duration("drain-delay", 0, "on SIGTERM, fail /healthz and keep serving for this long before closing the listener, so Kubernetes can remove the pod from Service endpoints first (the chart sets 5s; 0 for local runs)")
@@ -205,15 +230,85 @@ func main() {
 	oidcAudience := flag.String("oidc-audience", "", "required aud claim for bearer tokens (required with --oidc-issuer)")
 	oidcJWKSURL := flag.String("oidc-jwks-url", "", "explicit JWKS URL, skipping OIDC discovery")
 	oidcScopes := flag.String("oidc-required-scopes", "", "comma-separated scopes every bearer token must carry (scope or scp claim), e.g. telemetry:read")
+	haLease := flag.String("ha-lease", "", "enable leader/standby replicas using this Kubernetes Lease name (requires running in-cluster with RBAC for coordination.k8s.io leases; each replica needs its own --wal-path volume)")
+	replAddr := flag.String("replication-addr", ":8090", "with --ha-lease: address the replication RPC listens on")
+	advertiseAddr := flag.String("advertise-addr", "", "with --ha-lease: this replica's replication address as standbys reach it (default $POD_IP plus the --replication-addr port)")
+	identity := flag.String("identity", "", "with --ha-lease: this replica's identity (default $POD_NAME, then hostname)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	tlsFiles := tlsutil.RegisterFlags(flag.CommandLine)
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 
 	if _, err := logging.Setup(*logLevel); err != nil {
 		slog.Error("invalid --log-level", "err", err)
 		os.Exit(1)
 	}
+	serverTLS, err := tlsutil.Server(*tlsFiles, false)
+	if err != nil {
+		slog.Error("invalid TLS configuration", "err", err)
+		os.Exit(1)
+	}
+	clientTLS, err := tlsutil.Client(*tlsFiles)
+	if err != nil {
+		slog.Error("invalid TLS configuration", "err", err)
+		os.Exit(1)
+	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, closer, err := buildStore(*maxSamplesPerGPU, *walPath, *walCompactInterval)
+	if err != nil {
+		slog.Error("open store failed", "err", err)
+		os.Exit(1)
+	}
+
+	reg := metrics.New()
+	reg.NewGaugeFunc("gpu_telemetry_api_gpus", "GPUs with retained telemetry.", func() float64 { g, _ := st.Counts(); return float64(g) })
+	reg.NewGaugeFunc("gpu_telemetry_api_retained_entries", "Telemetry entries currently retained.", func() float64 { _, e := st.Counts(); return float64(e) })
+
+	var writer store.Writer = st
 	var draining atomic.Bool
-	opts := []apiserver.Option{apiserver.WithReadiness(func() bool { return !draining.Load() })}
+	ready := func() bool { return !draining.Load() }
+	var node *apiha.Node
+	if *haLease != "" {
+		if *identity == "" {
+			*identity = os.Getenv("POD_NAME")
+		}
+		if *identity == "" {
+			*identity, _ = os.Hostname()
+		}
+		addr := *advertiseAddr
+		if addr == "" {
+			_, port, _ := net.SplitHostPort(*replAddr)
+			addr = net.JoinHostPort(os.Getenv("POD_IP"), port)
+		}
+		_, apiPortStr, _ := net.SplitHostPort(*listenAddr)
+		apiPort, _ := strconv.Atoi(apiPortStr)
+		elector, err := ha.NewLeaseElector(ha.Config{Name: *haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: *identity, Address: addr})
+		if err != nil {
+			slog.Error("ha setup failed", "err", err)
+			os.Exit(1)
+		}
+		node, err = apiha.Start(ctx, apiha.Config{Store: st, Elector: elector, Identity: *identity, ReplicationAddr: *replAddr,
+			APIPort: apiPort, ServerTLS: serverTLS, ClientTLS: clientTLS})
+		if err != nil {
+			slog.Error("start replication failed", "err", err)
+			os.Exit(1)
+		}
+		writer = node
+		ready = func() bool { return !draining.Load() && node.Ready() }
+		reg.NewGaugeFunc("gpu_telemetry_api_leader", "1 if this replica is the write leader.", func() float64 { return b2f(node.Leading()) })
+		reg.NewGaugeFunc("gpu_telemetry_api_in_sync_standbys", "Standby replicas replicating synchronously from this leader.", func() float64 { return float64(node.InSyncStandbys()) })
+		inner := closer
+		closer = closerFunc(func() error { _ = node.Close(); return inner.Close() })
+	}
+
+	opts := []apiserver.Option{apiserver.WithReadiness(ready), apiserver.WithMetrics(reg),
+		apiserver.WithIngestClientCert(serverTLS != nil && serverTLS.ClientCAs != nil)}
 	if *oidcIssuer != "" {
 		v, err := oidc.New(oidc.Config{
 			Issuer:         *oidcIssuer,
@@ -227,27 +322,45 @@ func main() {
 		}
 		opts = append(opts, apiserver.WithBearerAuth(v))
 	}
+	srv := newHTTPServer(*listenAddr, apiserver.New(st, writer, *apiKey, opts...))
 
-	srv, closer, err := buildServer(*listenAddr, *maxSamplesPerGPU, *walPath, *apiKey, *walCompactInterval, opts...)
-	if err != nil {
-		slog.Error("build server failed", "err", err)
-		os.Exit(1)
+	var ln net.Listener
+	if serverTLS != nil {
+		ln, err = tls.Listen("tcp", *listenAddr, serverTLS)
+	} else {
+		ln, err = net.Listen("tcp", *listenAddr)
 	}
-	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
 		_ = closer.Close()
 		slog.Error("listen failed", "addr", *listenAddr, "err", err)
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	if node != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-node.Lost:
+				slog.Error("lost api write leadership; exiting to restart as a standby")
+				_ = srv.Close()
+				_ = closer.Close()
+				os.Exit(1)
+			}
+		}()
+	}
 	go func() { <-ctx.Done(); stop() }() // a second signal now kills immediately
 
-	slog.Info("listening", "addr", ln.Addr().String(), "wal_path", *walPath,
-		"api_key_auth", *apiKey != "", "oidc_issuer", *oidcIssuer, "max_samples_per_gpu", *maxSamplesPerGPU)
+	slog.Info("listening", "addr", ln.Addr().String(), "wal_path", *walPath, "tls", serverTLS != nil, "ha", *haLease != "",
+		"api_key_auth", *apiKey != "", "oidc_issuer", *oidcIssuer, "max_samples_per_gpu", *maxSamplesPerGPU, "version", version.Version)
 	if err := serve(ctx, srv, ln, closer, func() { draining.Store(true) }, *drainDelay, *shutdownTimeout); err != nil {
 		slog.Error("server exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }

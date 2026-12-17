@@ -3,28 +3,40 @@ package mq
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 )
 
 // DefaultPartitions and DefaultBufferSize are used when a topic is
-// auto-created on first use (by either a Publish or a Fetch against a topic
-// name the broker hasn't seen yet).
+// auto-created on first use.
 const (
 	DefaultPartitions = 10
 	DefaultBufferSize = 256
 )
 
+// MaxBatchMessages caps FetchBatch/PublishBatch sizes the broker will honor
+// in one call, bounding the memory a single RPC can pin.
+const MaxBatchMessages = 4096
+
+// Gate decides whether this broker may serve client RPCs right now (it is
+// the leader) and, after a publish, waits until the publish is safely
+// replicated. The zero Gate (nil funcs) serves everything with no
+// replication - a standalone broker.
+type Gate struct {
+	// IsLeader reports whether client RPCs may be served.
+	IsLeader func() bool
+	// AwaitReplicated blocks until every change made so far is held by the
+	// standby (or the standby is declared lagging), returning an error if
+	// this broker lost leadership meanwhile.
+	AwaitReplicated func(ctx context.Context) error
+}
+
 // BrokerService adapts a Broker to the net/rpc calling convention so it can
-// be exposed over the network by Server. Method signatures are dictated by
-// net/rpc: func (T) Name(args A, reply *R) error.
+// be exposed over the network by Server.
 type BrokerService struct {
 	broker            *Broker
 	defaultPartitions int
 	defaultBufferSize int
-
-	mu        sync.Mutex
-	consumers map[string]*Consumer // keyed by topic|partition|consumerID
+	gate              Gate
 }
 
 // NewBrokerService wraps broker for RPC exposure. defaultPartitions/
@@ -37,25 +49,36 @@ func NewBrokerService(broker *Broker, defaultPartitions, defaultBufferSize int) 
 	if defaultBufferSize <= 0 {
 		defaultBufferSize = DefaultBufferSize
 	}
-	return &BrokerService{
-		broker:            broker,
-		defaultPartitions: defaultPartitions,
-		defaultBufferSize: defaultBufferSize,
-		consumers:         make(map[string]*Consumer),
+	return &BrokerService{broker: broker, defaultPartitions: defaultPartitions, defaultBufferSize: defaultBufferSize}
+}
+
+func (s *BrokerService) leader() error {
+	if s.gate.IsLeader != nil && !s.gate.IsLeader() {
+		return ErrNotLeader
 	}
+	return nil
+}
+
+func (s *BrokerService) replicated() error {
+	if s.gate.AwaitReplicated == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.gate.AwaitReplicated(ctx)
 }
 
 func (s *BrokerService) topic(name string) (*Topic, error) {
 	return s.broker.EnsureTopic(name, s.defaultPartitions, s.defaultBufferSize)
 }
 
-// MaxBatchMessages caps FetchBatch/PublishBatch sizes the broker will
-// honor in one call, bounding the memory a single RPC can pin (gob decodes
-// the whole request/reply into memory at once).
-const MaxBatchMessages = 4096
-
-// Publish is the RPC entry point producers call.
+// Publish is the RPC entry point producers call. It replies only after the
+// message is replicated to the standby (when one is configured), so an
+// acknowledged publish survives a broker failover.
 func (s *BrokerService) Publish(args PublishArgs, reply *PublishReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
 	if s.broker.Draining() {
 		return ErrDraining
 	}
@@ -67,16 +90,20 @@ func (s *BrokerService) Publish(args PublishArgs, reply *PublishReply) error {
 	if err != nil {
 		return err
 	}
-	reply.Partition = msg.Partition
-	reply.Offset = msg.Offset
+	if err := s.replicated(); err != nil {
+		return err
+	}
+	reply.Partition, reply.Offset = msg.Partition, msg.Offset
 	return nil
 }
 
-// PublishBatch publishes args.Messages in order, each routed by its own
-// key, in one round trip - the producer-side half of amortizing per-call
-// RPC overhead at high message rates. It stops at the first failure,
+// PublishBatch publishes args.Messages in order in one round trip,
+// replicating once for the whole batch. It stops at the first failure,
 // reporting how many were enqueued before it.
 func (s *BrokerService) PublishBatch(args PublishBatchArgs, reply *PublishBatchReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
 	if s.broker.Draining() {
 		return ErrDraining
 	}
@@ -93,12 +120,14 @@ func (s *BrokerService) PublishBatch(args PublishBatchArgs, reply *PublishBatchR
 		}
 		reply.Published++
 	}
-	return nil
+	return s.replicated()
 }
 
-// Info is the RPC entry point clients use to discover (or create) a topic's
-// partition count.
+// Info discovers (or creates) a topic and returns its partition count.
 func (s *BrokerService) Info(args InfoArgs, reply *InfoReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
 	partitions, bufferSize := s.defaultPartitions, s.defaultBufferSize
 	if args.EnsurePartitions > 0 {
 		partitions = args.EnsurePartitions
@@ -114,67 +143,28 @@ func (s *BrokerService) Info(args InfoArgs, reply *InfoReply) error {
 	return nil
 }
 
-func (s *BrokerService) consumerFor(topicName string, partition int, consumerID string) (*Consumer, error) {
-	key := fmt.Sprintf("%s|%d|%s", topicName, partition, consumerID)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if c, ok := s.consumers[key]; ok {
-		return c, nil
+// fetch is the shared body of Fetch/FetchBatch.
+func (s *BrokerService) fetch(topicName string, partition int, consumerID, group string, generation, timeoutMillis int64, max int) (*Topic, []*Message, error) {
+	if err := s.leader(); err != nil {
+		return nil, nil, err
+	}
+	if group != "" {
+		if err := s.broker.groups.owns(group, consumerID, generation, partition); err != nil {
+			return nil, nil, err
+		}
 	}
 	t, err := s.topic(topicName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c, err := t.Subscribe(partition, consumerID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	s.consumers[key] = c
-	return c, nil
-}
-
-// Fetch is the RPC entry point consumers call; it long-polls up to
-// TimeoutMillis for a message before returning FetchReply{Empty: true}.
-func (s *BrokerService) Fetch(args FetchArgs, reply *FetchReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, args.ConsumerID)
-	if err != nil {
-		return err
-	}
-	timeout := time.Duration(args.TimeoutMillis) * time.Millisecond
+	timeout := time.Duration(timeoutMillis) * time.Millisecond
 	if timeout <= 0 {
 		timeout = time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	msg, err := c.Next(ctx)
-	if err != nil {
-		if err == context.DeadlineExceeded {
-			reply.Empty = true
-			return nil
-		}
-		return err
-	}
-	reply.Key = msg.Key
-	reply.Value = msg.Value
-	reply.Offset = msg.Offset
-	reply.Partition = msg.Partition
-	return nil
-}
-
-// FetchBatch is Fetch for up to args.MaxMessages messages at once (see
-// FetchBatchArgs). An empty reply.Messages means the long poll timed out.
-func (s *BrokerService) FetchBatch(args FetchBatchArgs, reply *FetchBatchReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, args.ConsumerID)
-	if err != nil {
-		return err
-	}
-	timeout := time.Duration(args.TimeoutMillis) * time.Millisecond
-	if timeout <= 0 {
-		timeout = time.Second
-	}
-	max := args.MaxMessages
 	if max <= 0 {
 		max = 1
 	}
@@ -183,15 +173,36 @@ func (s *BrokerService) FetchBatch(args FetchBatchArgs, reply *FetchBatchReply) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-
-	reply.Partition = args.Partition
 	msgs, err := c.NextBatch(ctx, max)
+	if err == context.DeadlineExceeded {
+		return t, nil, nil
+	}
+	return t, msgs, err
+}
+
+// Fetch long-polls up to TimeoutMillis for one message.
+func (s *BrokerService) Fetch(args FetchArgs, reply *FetchReply) error {
+	_, msgs, err := s.fetch(args.Topic, args.Partition, args.ConsumerID, args.Group, args.Generation, args.TimeoutMillis, 1)
 	if err != nil {
-		if err == context.DeadlineExceeded {
-			return nil
-		}
 		return err
 	}
+	if len(msgs) == 0 {
+		reply.Empty = true
+		return nil
+	}
+	m := msgs[0]
+	reply.Key, reply.Value, reply.Offset, reply.Partition = m.Key, m.Value, m.Offset, m.Partition
+	return nil
+}
+
+// FetchBatch long-polls for at least one message, then returns up to
+// MaxMessages already-ready ones.
+func (s *BrokerService) FetchBatch(args FetchBatchArgs, reply *FetchBatchReply) error {
+	_, msgs, err := s.fetch(args.Topic, args.Partition, args.ConsumerID, args.Group, args.Generation, args.TimeoutMillis, args.MaxMessages)
+	if err != nil {
+		return err
+	}
+	reply.Partition = args.Partition
 	reply.Messages = make([]FetchedMessage, len(msgs))
 	for i, m := range msgs {
 		reply.Messages[i] = FetchedMessage{Key: m.Key, Value: m.Value, Offset: m.Offset}
@@ -199,48 +210,81 @@ func (s *BrokerService) FetchBatch(args FetchBatchArgs, reply *FetchBatchReply) 
 	return nil
 }
 
-// AckBatch acknowledges args.Count messages of one partition at once.
-func (s *BrokerService) AckBatch(args AckBatchArgs, reply *AckReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, "")
-	if err != nil {
-		return err
+func (s *BrokerService) existing(topic string) (*Topic, error) {
+	if err := s.leader(); err != nil {
+		return nil, err
 	}
-	c.AckN(args.Count)
-	return nil
+	return s.broker.Topic(topic)
 }
 
-// NackBatch requeues every message in args.Messages (best effort, see
-// Nack), in order.
-func (s *BrokerService) NackBatch(args NackBatchArgs, reply *NackReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, "")
-	if err != nil {
-		return err
-	}
-	cause := fmt.Errorf("%s", args.Reason)
-	for _, m := range args.Messages {
-		c.Nack(&Message{Topic: args.Topic, Partition: args.Partition, Key: m.Key, Value: m.Value, Offset: m.Offset}, cause)
-	}
-	return nil
-}
-
-// Ack is the RPC entry point consumers call after successfully processing a
-// fetched message.
+// Ack acknowledges one message.
 func (s *BrokerService) Ack(args AckArgs, reply *AckReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, "")
+	t, err := s.existing(args.Topic)
 	if err != nil {
 		return err
 	}
-	c.Ack(&Message{Topic: args.Topic, Partition: args.Partition, Offset: args.Offset})
+	t.ack(args.Partition, []uint64{args.Offset})
 	return nil
 }
 
-// Nack is the RPC entry point consumers call when processing fails; the
-// message is best-effort requeued for redelivery.
-func (s *BrokerService) Nack(args NackArgs, reply *NackReply) error {
-	c, err := s.consumerFor(args.Topic, args.Partition, "")
+// AckBatch acknowledges messages of one partition by offset.
+func (s *BrokerService) AckBatch(args AckBatchArgs, reply *AckReply) error {
+	t, err := s.existing(args.Topic)
 	if err != nil {
 		return err
 	}
-	c.Nack(&Message{Topic: args.Topic, Partition: args.Partition, Key: args.Key, Value: args.Value, Offset: args.Offset}, fmt.Errorf("%s", args.Reason))
+	t.ack(args.Partition, args.Offsets)
+	return nil
+}
+
+// Nack returns one in-flight message for immediate redelivery.
+func (s *BrokerService) Nack(args NackArgs, reply *NackReply) error {
+	t, err := s.existing(args.Topic)
+	if err != nil {
+		return err
+	}
+	t.nack(args.Partition, []uint64{args.Offset})
+	return nil
+}
+
+// NackBatch returns in-flight messages of one partition for redelivery.
+func (s *BrokerService) NackBatch(args NackBatchArgs, reply *NackReply) error {
+	t, err := s.existing(args.Topic)
+	if err != nil {
+		return err
+	}
+	t.nack(args.Partition, args.Offsets)
+	return nil
+}
+
+// JoinGroup joins (or refreshes membership in) a consumer group.
+func (s *BrokerService) JoinGroup(args JoinArgs, reply *GroupReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
+	if _, err := s.topic(args.Topic); err != nil {
+		return err
+	}
+	gen, parts, err := s.broker.groups.Join(args.Group, args.Topic, args.Member, time.Duration(args.SessionMillis)*time.Millisecond)
+	reply.Generation, reply.Partitions = gen, parts
+	return err
+}
+
+// Heartbeat renews a member's lease and returns its assignment.
+func (s *BrokerService) Heartbeat(args HeartbeatArgs, reply *GroupReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
+	gen, parts, err := s.broker.groups.Heartbeat(args.Group, args.Member)
+	reply.Generation, reply.Partitions = gen, parts
+	return err
+}
+
+// LeaveGroup removes a member; its in-flight messages are redelivered.
+func (s *BrokerService) LeaveGroup(args LeaveArgs, reply *AckReply) error {
+	if err := s.leader(); err != nil {
+		return err
+	}
+	s.broker.groups.Leave(args.Group, args.Member)
 	return nil
 }

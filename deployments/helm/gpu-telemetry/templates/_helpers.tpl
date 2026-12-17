@@ -30,11 +30,91 @@ instead of overriding all three components' repository values - see
 README.md's "Pushing images to a registry" section.
 */}}
 {{- define "gpu-telemetry.image" -}}
+{{- $tag := .image.tag | default .appVersion | default "latest" -}}
 {{- if .global.imageRegistry -}}
-{{ .global.imageRegistry }}/{{ .image.repository }}:{{ .image.tag }}
+{{ .global.imageRegistry }}/{{ .image.repository }}:{{ $tag }}
 {{- else -}}
-{{ .image.repository }}:{{ .image.tag }}
+{{ .image.repository }}:{{ $tag }}
 {{- end -}}
+{{- end -}}
+
+{{/*
+gpu-telemetry.imageFor renders a component image: pass (list $ .Values.x.image).
+*/}}
+{{- define "gpu-telemetry.imageFor" -}}
+{{- $root := index . 0 -}}
+{{- include "gpu-telemetry.image" (dict "image" (index . 1) "global" $root.Values.global "appVersion" $root.Chart.AppVersion) -}}
+{{- end -}}
+
+{{/* TLS secret name (explicit, or the one cert-manager issues). */}}
+{{- define "gpu-telemetry.tlsSecret" -}}
+{{- if .Values.tls.secretName -}}{{ .Values.tls.secretName }}{{- else -}}{{ include "gpu-telemetry.fullname" . }}-internal-tls{{- end -}}
+{{- end -}}
+
+{{/* Container args enabling internal TLS (nothing when tls is off). */}}
+{{- define "gpu-telemetry.tlsArgs" -}}
+{{- if .Values.tls.enabled }}
+- --tls-cert-file=/etc/gpu-telemetry/tls/tls.crt
+- --tls-key-file=/etc/gpu-telemetry/tls/tls.key
+- --tls-ca-file=/etc/gpu-telemetry/tls/ca.crt
+- --tls-server-name={{ .Values.tls.serverName }}
+{{- end }}
+{{- end -}}
+
+{{- define "gpu-telemetry.tlsVolumeMount" -}}
+{{- if .Values.tls.enabled }}
+- name: internal-tls
+  mountPath: /etc/gpu-telemetry/tls
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "gpu-telemetry.tlsVolume" -}}
+{{- if .Values.tls.enabled }}
+- name: internal-tls
+  secret:
+    secretName: {{ include "gpu-telemetry.tlsSecret" . }}
+{{- end }}
+{{- end -}}
+
+{{/* Downward-API identity env for HA components. */}}
+{{- define "gpu-telemetry.podIdentityEnv" -}}
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+- name: POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: POD_IP
+  valueFrom:
+    fieldRef:
+      fieldPath: status.podIP
+{{- end -}}
+
+{{- define "gpu-telemetry.serviceAccountName" -}}
+{{ include "gpu-telemetry.fullname" . }}
+{{- end -}}
+
+{{/* Prometheus scrape annotations: pass (list $ port path). */}}
+{{- define "gpu-telemetry.scrapeAnnotations" -}}
+{{- $root := index . 0 -}}
+{{- if $root.Values.metrics.podAnnotations }}
+prometheus.io/scrape: "true"
+prometheus.io/port: {{ index . 1 | quote }}
+prometheus.io/path: {{ index . 2 | quote }}
+{{- if and $root.Values.tls.enabled (eq (index . 2) "/metrics") (eq (toString (index . 1)) (toString $root.Values.api.port)) }}
+prometheus.io/scheme: https
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "gpu-telemetry.imagePullSecrets" -}}
+{{- with .Values.global.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -57,13 +137,13 @@ different file - Helm evaluates the whole chart before filtering output)
 so this can't be skipped by rendering a subset of templates.
 */}}
 {{- define "gpu-telemetry.validate" -}}
-{{- if ne (int .Values.api.replicaCount) 1 -}}
-{{- fail (printf "api.replicaCount must be exactly 1 (got %d): the API gateway's store (and its WAL, if api.persistence.enabled) has no multi-writer/multi-replica path - see README.md's Known limitations." (int .Values.api.replicaCount)) -}}
+{{- if and (not .Values.api.ha.enabled) (ne (int .Values.api.replicaCount) 1) -}}
+{{- fail (printf "api.replicaCount must be exactly 1 (got %d) unless api.ha.enabled: a single api's store and WAL have one writer; for multiple replicas enable api.ha (leader/standby replication)." (int .Values.api.replicaCount)) -}}
 {{- end -}}
 {{- if or (lt (int .Values.streamer.replicaCount) 1) (gt (int .Values.streamer.replicaCount) 10) -}}
 {{- fail (printf "streamer.replicaCount must be between 1 and 10 (got %d) - matches cmd/streamer's own --shard-count validation; see README.md's scale trade-offs." (int .Values.streamer.replicaCount)) -}}
 {{- end -}}
-{{- if or (lt (int .Values.collector.replicaCount) 1) (gt (int .Values.collector.replicaCount) 10) -}}
+{{- if and (eq .Values.collector.mode "static") (or (lt (int .Values.collector.replicaCount) 1) (gt (int .Values.collector.replicaCount) 10)) -}}
 {{- fail (printf "collector.replicaCount must be between 1 and 10 (got %d) - matches cmd/collector's own --shard-count validation; see README.md's scale trade-offs." (int .Values.collector.replicaCount)) -}}
 {{- end -}}
 {{- if or (lt (int .Values.collector.batchSize) 1) (gt (int .Values.collector.batchSize) 1000) -}}
@@ -77,6 +157,33 @@ so this can't be skipped by rendering a subset of templates.
 {{- end -}}
 {{- if and .Values.api.envoy.enabled (ge (int .Values.api.envoy.preStopSleepSeconds) (int .Values.api.terminationGracePeriodSeconds)) -}}
 {{- fail "api.envoy.preStopSleepSeconds must be less than api.terminationGracePeriodSeconds." -}}
+{{- end -}}
+{{- if not (has .Values.collector.mode (list "static" "group")) -}}
+{{- fail (printf "collector.mode must be static or group (got %q)." .Values.collector.mode) -}}
+{{- end -}}
+{{- if not (has .Values.streamer.source (list "csv" "dcgm")) -}}
+{{- fail (printf "streamer.source must be csv or dcgm (got %q)." .Values.streamer.source) -}}
+{{- end -}}
+{{- if and (eq .Values.collector.mode "group") (gt (int .Values.collector.replicaCount) (int .Values.pipeline.partitions)) -}}
+{{- fail (printf "collector.replicaCount (%d) exceeds pipeline.partitions (%d): in group mode the extra collectors would own nothing." (int .Values.collector.replicaCount) (int .Values.pipeline.partitions)) -}}
+{{- end -}}
+{{- if and .Values.collector.autoscaling.enabled (ne .Values.collector.mode "group") -}}
+{{- fail "collector.autoscaling requires collector.mode=group (static shards have their index baked into each Deployment, so an HPA can't resize them)." -}}
+{{- end -}}
+{{- if and .Values.collector.autoscaling.enabled (gt (int .Values.collector.autoscaling.maxReplicas) (int .Values.pipeline.partitions)) -}}
+{{- fail (printf "collector.autoscaling.maxReplicas (%d) exceeds pipeline.partitions (%d)." (int .Values.collector.autoscaling.maxReplicas) (int .Values.pipeline.partitions)) -}}
+{{- end -}}
+{{- if and .Values.broker.ha.enabled (lt (int .Values.broker.ha.replicas) 2) -}}
+{{- fail "broker.ha.replicas must be at least 2." -}}
+{{- end -}}
+{{- if and .Values.api.ha.enabled (lt (int .Values.api.replicaCount) 2) -}}
+{{- fail "api.ha.enabled requires api.replicaCount >= 2." -}}
+{{- end -}}
+{{- if and .Values.tls.enabled (not .Values.tls.secretName) (not .Values.tls.certManager.enabled) -}}
+{{- fail "tls.enabled requires tls.secretName or tls.certManager.enabled." -}}
+{{- end -}}
+{{- if and .Values.tls.certManager.enabled (not .Values.tls.certManager.issuerRef.name) -}}
+{{- fail "tls.certManager.enabled requires tls.certManager.issuerRef.name." -}}
 {{- end -}}
 {{- if not (has .Values.pipeline.logLevel (list "debug" "info" "warn" "error")) -}}
 {{- fail (printf "pipeline.logLevel must be debug, info, warn or error (got %q) - every binary rejects anything else at startup." .Values.pipeline.logLevel) -}}

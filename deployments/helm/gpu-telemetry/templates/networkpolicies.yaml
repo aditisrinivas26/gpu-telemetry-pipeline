@@ -29,6 +29,13 @@ spec:
             matchLabels:
               {{- $sel | nindent 14 }}
               app.kubernetes.io/component: collector
+        {{- if .Values.broker.ha.enabled }}
+        # The standby replicates from the leader over the same port.
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: broker
+        {{- end }}
     # Probes, /stats and /metrics (read-only).
     - ports:
         - port: health
@@ -56,6 +63,13 @@ spec:
             matchLabels:
               {{- $sel | nindent 14 }}
               app.kubernetes.io/component: collector
+        {{- if .Values.api.ha.enabled }}
+        # Standbys forward writes to the leader.
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: api
+        {{- end }}
         {{- if not .Values.api.envoy.enabled }}
         # ...and, without Envoy in front, so are the public API's clients.
         {{- if .Values.networkPolicy.apiClients }}
@@ -64,6 +78,16 @@ spec:
         - podSelector: {}
         {{- end }}
         {{- end }}
+    {{- if .Values.api.ha.enabled }}
+    # Replication between api replicas only.
+    - ports:
+        - port: replication
+      from:
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+              app.kubernetes.io/component: api
+    {{- end }}
     {{- if .Values.api.envoy.enabled }}
     # With Envoy, public clients use the edge port only (which refuses
     # /internal/*); the app port stays collector-only.

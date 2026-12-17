@@ -111,6 +111,22 @@ data:
                   - endpoint:
                       address:
                         socket_address: { address: 127.0.0.1, port_value: {{ .Values.api.port }} }
+          {{- if .Values.tls.enabled }}
+          # Internal TLS is on, so the api listener speaks TLS: verify it
+          # against the internal CA and SAN (Envoy only proxies public
+          # paths, so it presents no client certificate).
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+              sni: {{ .Values.tls.serverName }}
+              common_tls_context:
+                validation_context:
+                  trusted_ca: { filename: /etc/gpu-telemetry/tls/ca.crt }
+                  match_typed_subject_alt_names:
+                    - san_type: DNS
+                      matcher: { exact: {{ .Values.tls.serverName }} }
+          {{- end }}
           circuit_breakers:
             thresholds:
               - max_connections: 1024

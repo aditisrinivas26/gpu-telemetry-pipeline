@@ -1,0 +1,36 @@
+{{- if and (not .Values.blueGreen.routerOnly) (or .Values.broker.ha.enabled .Values.api.ha.enabled) }}
+# HA leader election: broker and api pods read and update their Lease
+# (coordination.k8s.io) - nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "gpu-telemetry.serviceAccountName" . }}
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-leases
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "gpu-telemetry.fullname" . }}-leases
+  labels:
+    {{- include "gpu-telemetry.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "gpu-telemetry.fullname" . }}-leases
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "gpu-telemetry.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

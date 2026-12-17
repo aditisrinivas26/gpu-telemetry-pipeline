@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -515,4 +517,56 @@ func (s *MemoryStore) FleetSummary(ctx context.Context) (FleetSummary, error) {
 	sort.Slice(fs.Hotspots, func(i, j int) bool { return fs.Hotspots[i].MetricName < fs.Hotspots[j].MetricName })
 
 	return fs, nil
+}
+
+// Page returns up to max retained entries in a stable order (GPU uuid, then
+// timestamp), starting after cursor (empty = from the beginning), plus the
+// cursor for the next page and whether this was the last one. It is how an
+// api standby copies the leader's retained window without one giant
+// allocation; entries written or evicted while paging may or may not be
+// included - replication replays everything after the snapshot position,
+// and Put is idempotent, so that's harmless.
+func (s *MemoryStore) Page(cursor string, max int) ([]Entry, string, bool) {
+	if max <= 0 {
+		max = 5000
+	}
+	uuid, idx := cursor, 0
+	if i := strings.LastIndexByte(cursor, '\x00'); i >= 0 {
+		uuid = cursor[:i]
+		idx, _ = strconv.Atoi(cursor[i+1:])
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.gpus))
+	for id := range s.gpus {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	start := sort.SearchStrings(ids, uuid)
+	out := make([]Entry, 0, max)
+	for i := start; i < len(ids); i++ {
+		entries := s.gpus[ids[i]].entries
+		from := 0
+		if ids[i] == uuid {
+			from = idx
+		}
+		for j := from; j < len(entries); j++ {
+			if len(out) == max {
+				return out, ids[i] + "\x00" + strconv.Itoa(j), false
+			}
+			out = append(out, entries[j])
+		}
+	}
+	return out, "", true
+}
+
+// Counts returns how many GPUs and retained entries the store holds (for
+// metrics).
+func (s *MemoryStore) Counts() (gpus, entries int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.gpus {
+		entries += len(rec.entries)
+	}
+	return len(s.gpus), entries
 }

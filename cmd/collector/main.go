@@ -8,11 +8,13 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,12 +22,21 @@ import (
 	"syscall"
 	"time"
 
+	"gputelemetry/internal/brokerha"
 	"gputelemetry/internal/collector"
+	"gputelemetry/internal/ha"
 	"gputelemetry/internal/healthz"
 	"gputelemetry/internal/logging"
+	"gputelemetry/internal/metrics"
 	"gputelemetry/internal/mq"
 	"gputelemetry/internal/store"
+	"gputelemetry/internal/tlsutil"
+	"gputelemetry/internal/version"
 )
+
+// brokerTLS is the client TLS configuration for broker connections (nil =
+// plaintext), set from the --tls-* flags.
+var brokerTLS *tls.Config
 
 func main() {
 	var (
@@ -33,19 +44,30 @@ func main() {
 		listenAddr       = flag.String("listen-addr", ":9090", "address to listen on when --role=broker")
 		brokerAddr       = flag.String("broker-addr", "localhost:9090", "broker address to connect to when --role=collector")
 		topic            = flag.String("topic", "gpu-telemetry", "mq topic name")
-		partitions       = flag.Int("partitions", mq.DefaultPartitions, "number of partitions for the topic (broker authoritative; max 10 collector shards make sense of this)")
+		partitions       = flag.Int("partitions", mq.DefaultPartitions, "number of partitions for the topic (broker authoritative)")
 		bufferSize       = flag.Int("buffer-size", mq.DefaultBufferSize, "per-partition bounded buffer size")
-		shardIndex       = flag.Int("shard-index", 0, "this collector instance's shard index [0, shard-count)")
-		shardCount       = flag.Int("shard-count", 1, "total number of collector instances sharing the topic (max 10)")
-		apiAddr          = flag.String("api-addr", "http://localhost:8080", "cmd/api base URL entries are forwarded to")
+		shardIndex       = flag.Int("shard-index", 0, "static mode: this collector instance's shard index [0, shard-count)")
+		shardCount       = flag.Int("shard-count", 1, "static mode: total number of collector instances sharing the topic (max 10)")
+		group            = flag.String("group", "", "consumer-group mode: join this group and let the broker assign partitions (replaces --shard-index/--shard-count; lets collectors scale freely, e.g. by an HPA)")
+		sessionTimeout   = flag.Duration("session-timeout", mq.DefaultSessionTimeout, "consumer-group mode: lease; a member silent this long is presumed dead and its partitions (and in-flight messages) reassigned")
+		apiAddr          = flag.String("api-addr", "http://localhost:8080", "cmd/api base URL entries are forwarded to (https://... with internal TLS)")
 		collectorID      = flag.String("collector-id", "", "identifier for this collector instance (defaults to hostname)")
-		healthAddr       = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
+		healthAddr       = flag.String("health-addr", "", "if set, serve GET /healthz (readiness), GET /livez (liveness) and GET /metrics on this address")
 		logLevel         = flag.String("log-level", "info", logging.FlagUsage)
 		batchSize        = flag.Int("batch-size", 100, "--role=collector: max messages fetched, written to the API and acked per round trip (1 = one at a time; capped at "+fmt.Sprint(store.MaxIngestBatch)+"). Batches never wait to fill: at low rates each batch is whatever is already buffered, usually 1")
 		progressInterval = flag.Duration("progress-interval", 30*time.Second, "log an INFO progress/stats summary this often (0 disables)")
-		drainTimeout     = flag.Duration("drain-timeout", 10*time.Second, "--role=broker: on SIGTERM, stop accepting publishes and wait up to this long for collectors to empty the buffers before exiting (0 = exit immediately, dropping buffered messages). Keep below the pod's terminationGracePeriodSeconds")
+		drainTimeout     = flag.Duration("drain-timeout", 10*time.Second, "--role=broker: on SIGTERM, stop accepting publishes and wait up to this long for every message to be delivered and acked before exiting (0 = exit immediately). Keep below the pod's terminationGracePeriodSeconds")
+		visibility       = flag.Duration("visibility-timeout", mq.DefaultVisibilityTimeout, "--role=broker: redeliver a delivered message if it isn't acked within this long (consumer crashed or hung)")
+		haLease          = flag.String("ha-lease", "", "--role=broker: enable leader/standby HA using this Kubernetes Lease name (requires running in-cluster with RBAC for coordination.k8s.io leases)")
+		advertiseAddr    = flag.String("advertise-addr", "", "--role=broker with --ha-lease: this pod's address standbys replicate from (default $POD_IP plus the --listen-addr port)")
+		showVersion      = flag.Bool("version", false, "print the version and exit")
 	)
+	tlsFiles := tlsutil.RegisterFlags(flag.CommandLine)
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 
 	if _, err := logging.Setup(*logLevel); err != nil {
 		slog.Error("invalid --log-level", "err", err)
@@ -57,6 +79,13 @@ func main() {
 		*collectorID = host
 	}
 
+	clientTLS, err := tlsutil.Client(*tlsFiles)
+	if err != nil {
+		slog.Error("invalid TLS configuration", "err", err)
+		os.Exit(1)
+	}
+	brokerTLS = clientTLS
+
 	health, err := healthz.Start(*healthAddr)
 	if err != nil {
 		slog.Error("start health server failed", "health_addr", *healthAddr, "err", err)
@@ -66,18 +95,31 @@ func main() {
 
 	switch *role {
 	case "broker":
-		runBroker(*listenAddr, *topic, *partitions, *bufferSize, *drainTimeout, *progressInterval, health)
-	case "collector":
-		if err := validateShardCount(*shardCount); err != nil {
-			slog.Error("invalid --shard-count", "err", err)
+		serverTLS, err := tlsutil.Server(*tlsFiles, true)
+		if err != nil {
+			slog.Error("invalid TLS configuration", "err", err)
 			os.Exit(1)
+		}
+		runBroker(brokerConfig{
+			listenAddr: *listenAddr, topic: *topic, partitions: *partitions, bufferSize: *bufferSize,
+			drainTimeout: *drainTimeout, progressInterval: *progressInterval, visibility: *visibility,
+			haLease: *haLease, advertiseAddr: *advertiseAddr, identity: *collectorID,
+			serverTLS: serverTLS, clientTLS: clientTLS,
+		}, health)
+	case "collector":
+		if *group == "" {
+			if err := validateShardCount(*shardCount); err != nil {
+				slog.Error("invalid --shard-count", "err", err)
+				os.Exit(1)
+			}
 		}
 		cfg := collectorConfig{
 			id: *collectorID, brokerAddr: *brokerAddr, topic: *topic,
 			partitions: *partitions, bufferSize: *bufferSize,
 			shardIndex: *shardIndex, shardCount: *shardCount,
+			group: *group, session: *sessionTimeout,
 			apiAddr: *apiAddr, batchSize: collector.ClampBatchSize(*batchSize),
-			progressInterval: *progressInterval,
+			progressInterval: *progressInterval, apiTLS: clientTLS,
 		}
 		runCollector(cfg, health)
 	default:
@@ -125,7 +167,7 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string, health *health
 	backoff := initialBackoff
 	attempt := 0
 	for {
-		client, err := mq.Dial(addr)
+		client, err := mq.DialTLS(addr, brokerTLS)
 		if err == nil {
 			return client, nil
 		}
@@ -149,106 +191,157 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string, health *health
 	}
 }
 
-func runBroker(listenAddr, topic string, partitions, bufferSize int, drainTimeout, progressInterval time.Duration, health *healthz.Server) {
+type brokerConfig struct {
+	listenAddr, topic                          string
+	partitions, bufferSize                     int
+	drainTimeout, progressInterval, visibility time.Duration
+	haLease, advertiseAddr, identity           string
+	serverTLS, clientTLS                       *tls.Config
+}
+
+func runBroker(cfg brokerConfig, health *healthz.Server) {
 	log := slog.With("component", "broker")
-	broker := mq.NewBroker()
-	topicHandle, err := broker.CreateTopic(topic, partitions, bufferSize)
-	if err != nil {
-		log.Error("create topic failed", "topic", topic, "err", err)
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var elector ha.Elector
+	if cfg.haLease != "" {
+		addr := cfg.advertiseAddr
+		if addr == "" {
+			_, port, _ := net.SplitHostPort(cfg.listenAddr)
+			addr = net.JoinHostPort(os.Getenv("POD_IP"), port)
+		}
+		e, err := ha.NewLeaseElector(ha.Config{Name: cfg.haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: cfg.identity, Address: addr})
+		if err != nil {
+			log.Error("ha setup failed", "err", err)
+			os.Exit(1)
+		}
+		elector = e
 	}
 
-	server, err := mq.Listen(listenAddr, broker, partitions, bufferSize)
+	node, err := brokerha.Start(ctx, brokerha.Config{
+		ListenAddr: cfg.listenAddr, Topic: cfg.topic, Partitions: cfg.partitions, BufferSize: cfg.bufferSize,
+		VisibilityTimeout: cfg.visibility, ServerTLS: cfg.serverTLS, ClientTLS: cfg.clientTLS,
+		Elector: elector, Identity: cfg.identity, Log: log,
+	})
 	if err != nil {
-		log.Error("listen failed", "listen_addr", listenAddr, "err", err)
+		log.Error("listen failed", "listen_addr", cfg.listenAddr, "err", err)
 		os.Exit(1)
 	}
-	log.Info("broker listening", "addr", server.Addr(), "topic", topic, "partitions", partitions, "buffer_size", bufferSize, "drain_timeout", drainTimeout)
-	health.SetReady(true)
-	// Surfaces internal/mq's per-partition counters (buffered/capacity/
-	// published/delivered/acked/nacked/dropped) - Buffered summed across
-	// partitions is the queue-depth signal an autoscaler would key off (see
-	// docs/DESIGN_ANALYSIS.md "Dynamic scaling").
+	broker := node.Broker()
+	log.Info("broker listening", "addr", node.Addr(), "topic", cfg.topic, "partitions", cfg.partitions, "buffer_size", cfg.bufferSize,
+		"visibility_timeout", cfg.visibility, "drain_timeout", cfg.drainTimeout, "ha", cfg.haLease != "", "tls", cfg.serverTLS != nil, "version", version.Version)
+
+	// Readiness = "serving clients": always for a standalone broker; only
+	// the leader in HA mode, so the broker Service routes to it alone.
+	readyLoop := func() {
+		t := time.NewTicker(250 * time.Millisecond)
+		defer t.Stop()
+		for {
+			health.SetReady(node.Serving() && !broker.Draining())
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}
+	go readyLoop()
+
+	stats := func() []mq.Stats {
+		t, err := broker.Topic(cfg.topic)
+		if err != nil {
+			return nil
+		}
+		return t.Stats()
+	}
 	health.Handle("GET /stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(topicHandle.Stats())
+		_ = json.NewEncoder(w).Encode(map[string]any{"partitions": stats(), "groups": broker.Groups(), "leader": node.Serving(), "in_sync_standbys": node.InSyncStandbys()})
 	})
-	// The same counters in Prometheus text exposition format, so a
-	// Prometheus scrape (and from it KEDA or the Prometheus Adapter) can
-	// use queue depth as a scaling/alerting signal without a sidecar
-	// exporter. Stdlib-only: the format is plain text.
-	health.Handle("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		writePrometheus(w, topic, topicHandle.Stats(), broker.Draining())
-	})
-	// The broker is a reactive server (accept + serve RPCs), not a loop
-	// over rows/messages like cmd/streamer/cmd/collector, so there's no
-	// single natural per-iteration call site for Beat(); a ticker still
-	// catches the liveness probe's actual purpose (the Go runtime itself
-	// wedging solid) since that would stop this ticker goroutine firing
-	// too. See internal/healthz.StartSelfBeat's doc comment.
+	reg := metrics.New()
+	reg.NewGaugeFunc("gpu_telemetry_broker_leader", "1 if this broker is the serving leader.", func() float64 { return b2f(node.Serving()) })
+	reg.NewGaugeFunc("gpu_telemetry_broker_in_sync_standbys", "Standbys replicating synchronously from this leader.", func() float64 { return float64(node.InSyncStandbys()) })
+	reg.NewGaugeFunc("gpu_telemetry_broker_standby_synced", "1 if this standby holds a complete copy of the leader's state.", func() float64 { return b2f(node.StandbySynced()) })
+	reg.NewGaugeFunc("gpu_telemetry_broker_pending_messages", "Buffered plus in-flight messages across all topics.", func() float64 { return float64(broker.Pending()) })
+	reg.NewGaugeFunc("gpu_telemetry_build_info", "Always 1; see the version label in logs.", func() float64 { return 1 })
+	health.Handle("GET /metrics", reg.Handler(func(w io.Writer) { writePrometheus(w, cfg.topic, stats(), broker.Draining()) }))
 	health.StartSelfBeat(healthz.DefaultLivenessWindow / 3)
 
 	var lastPublished uint64
-	progress := logging.StartProgress(log, progressInterval, "broker stats", func(elapsed time.Duration) []any {
-		t := sumStats(topicHandle.Stats())
+	progress := logging.StartProgress(log, cfg.progressInterval, "broker stats", func(elapsed time.Duration) []any {
+		t := sumStats(stats())
 		rate := logging.Rate(int64(t.Published-lastPublished), elapsed)
 		lastPublished = t.Published
-		return []any{"buffered", t.Buffered, "capacity", t.Capacity, "published", t.Published, "delivered", t.Delivered,
-			"acked", t.Acked, "nacked", t.Nacked, "dropped", t.Dropped, "publish_rate_per_s", rate}
+		return []any{"leader", node.Serving(), "in_sync_standbys", node.InSyncStandbys(), "buffered", t.Buffered, "in_flight", t.InFlight,
+			"published", t.Published, "delivered", t.Delivered, "acked", t.Acked, "nacked", t.Nacked, "redelivered", t.Redelivered, "publish_rate_per_s", rate}
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-node.Lost:
+		// Lost leadership while serving: exit so Kubernetes restarts this
+		// pod as a fresh standby (see internal/brokerha).
+		log.Error("lost broker leadership; exiting to restart as standby")
+		progress.Stop()
+		_ = node.Close()
+		os.Exit(1)
+	}
 	stop() // a second SIGTERM/SIGINT now kills the process immediately
 
-	// Graceful drain: readiness off (no new connections routed here),
-	// refuse new publishes, keep serving fetches/acks until collectors have
-	// emptied every buffer or drainTimeout passes - then close. Without
-	// this, every message still buffered at SIGTERM (up to partitions x
-	// buffer-size) was dropped on every broker restart/rollout.
+	// Graceful drain: readiness off, refuse new publishes, keep serving
+	// fetches/acks until every message is delivered *and acked* or the
+	// drain timeout passes. In HA mode a standby already holds everything
+	// unacked, so the drain mostly shortens the time to a clean handover.
 	health.SetReady(false)
-	if drainTimeout > 0 {
+	if cfg.drainTimeout > 0 && node.Serving() {
 		broker.StartDraining()
-		buffered := broker.Buffered()
-		log.Info("broker draining", "buffered", buffered, "drain_timeout", drainTimeout)
-		drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		pending := broker.Pending()
+		log.Info("broker draining", "pending", pending, "drain_timeout", cfg.drainTimeout)
+		drainCtx, cancel := context.WithTimeout(context.Background(), cfg.drainTimeout)
 		start := time.Now()
 		err := broker.WaitDrained(drainCtx, 50*time.Millisecond)
 		cancel()
 		if err != nil {
-			log.Warn("drain timed out; dropping remaining buffered messages", "remaining", broker.Buffered(), "waited", time.Since(start))
+			log.Warn("drain timed out", "remaining", broker.Pending(), "waited", time.Since(start), "replicated_to_standby", node.InSyncStandbys() > 0)
 		} else {
-			log.Info("broker drained", "drained", buffered, "took", time.Since(start))
+			log.Info("broker drained", "drained", pending, "took", time.Since(start))
 		}
 	}
 	progress.Stop()
-
-	log.Info("broker shutting down", "stats", sumStats(topicHandle.Stats()))
-	if err := server.Close(); err != nil {
+	log.Info("broker shutting down", "stats", sumStats(stats()))
+	if err := node.Close(); err != nil {
 		log.Warn("broker close failed", "err", err)
 	}
-	_ = broker.Close()
+}
+
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // writePrometheus renders per-partition queue stats in Prometheus text
-// exposition format (one gauge for depth/capacity, counters for the rest).
+// exposition format (gauges for depth/in-flight/capacity, counters for the
+// rest).
 func writePrometheus(w io.Writer, topic string, stats []mq.Stats, draining bool) {
 	type metric struct {
 		name, help, typ string
 		value           func(mq.Stats) float64
 	}
-	metrics := []metric{
-		{"gpu_telemetry_mq_buffered_messages", "Undelivered messages buffered in the partition (queue depth).", "gauge", func(s mq.Stats) float64 { return float64(s.Buffered) }},
+	ms := []metric{
+		{"gpu_telemetry_mq_buffered_messages", "Messages ready for delivery in the partition (queue depth).", "gauge", func(s mq.Stats) float64 { return float64(s.Buffered) }},
+		{"gpu_telemetry_mq_inflight_messages", "Messages delivered and awaiting ack.", "gauge", func(s mq.Stats) float64 { return float64(s.InFlight) }},
 		{"gpu_telemetry_mq_capacity_messages", "Partition buffer capacity.", "gauge", func(s mq.Stats) float64 { return float64(s.Capacity) }},
 		{"gpu_telemetry_mq_published_total", "Messages enqueued (highest offset).", "counter", func(s mq.Stats) float64 { return float64(s.Published) }},
-		{"gpu_telemetry_mq_delivered_total", "Messages handed to consumers, including redeliveries.", "counter", func(s mq.Stats) float64 { return float64(s.Delivered) }},
+		{"gpu_telemetry_mq_delivered_total", "Deliveries, including redeliveries.", "counter", func(s mq.Stats) float64 { return float64(s.Delivered) }},
 		{"gpu_telemetry_mq_acked_total", "Messages acknowledged.", "counter", func(s mq.Stats) float64 { return float64(s.Acked) }},
 		{"gpu_telemetry_mq_nacked_total", "Messages negatively acknowledged.", "counter", func(s mq.Stats) float64 { return float64(s.Nacked) }},
-		{"gpu_telemetry_mq_dropped_total", "Nacked messages dropped because the buffer was full.", "counter", func(s mq.Stats) float64 { return float64(s.Dropped) }},
+		{"gpu_telemetry_mq_redelivered_total", "Messages redelivered after a visibility timeout or consumer loss.", "counter", func(s mq.Stats) float64 { return float64(s.Redelivered) }},
+		{"gpu_telemetry_mq_dropped_total", "Always 0 since in-flight tracking (kept for dashboards).", "counter", func(s mq.Stats) float64 { return float64(s.Dropped) }},
 	}
-	for _, m := range metrics {
+	for _, m := range ms {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", m.name, m.help, m.name, m.typ)
 		for _, s := range stats {
 			fmt.Fprintf(w, "%s{topic=%q,partition=\"%d\"} %g\n", m.name, topic, s.Partition, m.value(s))
@@ -267,11 +360,13 @@ func sumStats(stats []mq.Stats) mq.Stats {
 	t := mq.Stats{Partition: -1}
 	for _, s := range stats {
 		t.Buffered += s.Buffered
+		t.InFlight += s.InFlight
 		t.Capacity += s.Capacity
 		t.Published += s.Published
 		t.Delivered += s.Delivered
 		t.Acked += s.Acked
 		t.Nacked += s.Nacked
+		t.Redelivered += s.Redelivered
 		t.Dropped += s.Dropped
 	}
 	return t
@@ -281,9 +376,12 @@ type collectorConfig struct {
 	id, brokerAddr, topic  string
 	partitions, bufferSize int
 	shardIndex, shardCount int
+	group                  string
+	session                time.Duration
 	apiAddr                string
 	batchSize              int
 	progressInterval       time.Duration
+	apiTLS                 *tls.Config
 }
 
 func runCollector(cfg collectorConfig, health *healthz.Server) {
@@ -292,12 +390,27 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// A floor under PartitionConsumer.Run's explicit per-fetch-attempt Beat()
-	// below. See StartSelfBeat's doc comment.
 	health.StartSelfBeat(healthz.DefaultLivenessWindow / 3)
 
-	writer := store.NewHTTPWriter(cfg.apiAddr, 5*time.Second)
+	writer := store.NewHTTPWriterTLS(cfg.apiAddr, 5*time.Second, cfg.apiTLS)
 	stats := &collector.Counters{}
+	reg := metrics.New()
+	for _, c := range []struct {
+		name, help string
+		v          func() int64
+	}{
+		{"gpu_telemetry_collector_processed_total", "Entries stored.", stats.Processed.Load},
+		{"gpu_telemetry_collector_malformed_total", "Messages dropped as malformed.", stats.Malformed.Load},
+		{"gpu_telemetry_collector_write_errors_total", "Entries whose store write failed (retried).", stats.WriteErrors.Load},
+		{"gpu_telemetry_collector_lost_total", "Entries lost after store and broker both failed.", stats.Lost.Load},
+		{"gpu_telemetry_collector_batches_total", "Batches processed.", stats.Batches.Load},
+	} {
+		v := c.v
+		reg.NewCounterFunc(c.name, c.help, func() float64 { return float64(v()) })
+	}
+	assigned := reg.NewGauge("gpu_telemetry_collector_assigned_partitions", "Partitions this collector currently consumes.")
+	health.Handle("GET /metrics", reg.Handler())
+
 	var lastProcessed int64
 	progress := logging.StartProgress(log, cfg.progressInterval, "collector progress", func(elapsed time.Duration) []any {
 		p := stats.Processed.Load()
@@ -308,94 +421,82 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 	})
 	defer progress.Stop()
 
-	client, err := dialBrokerWithRetry(ctx, cfg.brokerAddr, label, health)
-	if err != nil {
-		log.Warn("gave up waiting for broker", "broker_addr", cfg.brokerAddr, "err", err)
-		return
+	member := ""
+	if cfg.group != "" {
+		member = collector.MemberID(cfg.id)
 	}
+	log.Info("collector starting", "mode", map[bool]string{true: "group", false: "static"}[cfg.group != ""], "group", cfg.group,
+		"shard_index", cfg.shardIndex, "shard_count", cfg.shardCount, "api_addr", cfg.apiAddr, "tls", cfg.apiTLS != nil, "version", version.Version)
 
-	// The outer loop here is what makes the collector resilient to the
-	// broker *restarting* after a successful connection (e.g. its pod
-	// being replaced), not just to it being briefly unready at startup
-	// (dialBrokerWithRetry above). Once a connection dies, every
-	// partition goroutine's fetch starts failing with
-	// mq.IsConnectionLost(err) == true forever; without reconnecting here
-	// each of them span fetch attempts as fast as the CPU allowed -
-	// confirmed live at 283,662 log lines in a 5-second window on a
-	// 2-vCPU cluster (see docs/K8S_E2E_REPORT_2.md) - instead of backing
-	// off and recovering.
-	for {
+	for ctx.Err() == nil {
+		client, err := dialBrokerWithRetry(ctx, cfg.brokerAddr, label, health)
+		if err != nil {
+			break // ctx cancelled while waiting
+		}
 		numPartitions, err := client.EnsureTopic(ctx, cfg.topic, cfg.partitions, cfg.bufferSize)
 		if err != nil {
-			// A connection that died between dialBrokerWithRetry succeeding
-			// and this call (or mid-call) is recoverable the same way a
-			// connection dying later, mid-consume, already is below -
-			// reconnect and retry. Any other error here is a genuine
-			// configuration problem (or ctx was cancelled, in which case
-			// dialBrokerWithRetry itself will immediately fail below).
-			if mq.IsConnectionLost(err) && ctx.Err() == nil {
-				log.Warn("broker connection lost while ensuring topic; reconnecting", "topic", cfg.topic)
+			_ = client.Close()
+			if mq.IsConnectionLost(err) || ctx.Err() != nil {
 				health.SetReady(false)
-				_ = client.Close()
-				client, err = dialBrokerWithRetry(ctx, cfg.brokerAddr, label, health)
-				if err != nil {
-					break // ctx cancelled while waiting to reconnect
-				}
+				log.Warn("broker connection lost while ensuring topic; reconnecting", "err", err)
 				continue
-			}
-			if ctx.Err() != nil {
-				break
 			}
 			log.Error("ensure topic failed", "topic", cfg.topic, "err", err)
 			os.Exit(1)
 		}
 		health.SetReady(true)
 
-		assigned := mq.AssignPartitions(numPartitions, cfg.shardIndex, cfg.shardCount)
-		if len(assigned) == 0 {
-			log.Info("owns zero partitions; idling", "shard_index", cfg.shardIndex, "shard_count", cfg.shardCount, "num_partitions", numPartitions)
-			<-ctx.Done()
-			_ = client.Close()
-			health.SetReady(false)
-			return
+		if cfg.group != "" {
+			err = collector.RunGroup(ctx, collector.GroupConfig{
+				Client: client, Group: cfg.group, Topic: cfg.topic, Member: member, Session: cfg.session,
+				Writer: writer, Log: log, Health: health, Stats: stats, BatchSize: cfg.batchSize,
+				OnAssignment: func(_ int64, p []int) { assigned.Set(float64(len(p))) },
+			})
+		} else {
+			err = runStatic(ctx, cfg, client, numPartitions, writer, log, health, stats, assigned)
 		}
-		log.Info("consuming partitions", "partitions", assigned, "topic", cfg.topic, "num_partitions", numPartitions,
-			"shard_index", cfg.shardIndex, "shard_count", cfg.shardCount, "batch_size", cfg.batchSize, "api_addr", cfg.apiAddr)
-
-		var wg sync.WaitGroup
-		for _, partition := range assigned {
-			wg.Add(1)
-			go func(partition int) {
-				defer wg.Done()
-				pc := &collector.PartitionConsumer{
-					Consumer:  client.NewConsumer(cfg.topic, partition, fmt.Sprintf("%s-p%d", cfg.id, partition)),
-					Writer:    writer,
-					Log:       log.With("partition", partition),
-					Health:    health,
-					Stats:     stats,
-					BatchSize: cfg.batchSize,
-				}
-				_ = pc.Run(ctx)
-			}(partition)
-		}
-		wg.Wait()
 		_ = client.Close()
-
 		if ctx.Err() != nil {
-			health.SetReady(false)
 			break
 		}
-
-		// Every PartitionConsumer.Run returned nil only when ctx.Err() !=
-		// nil (handled above), so reaching here means at least one of them
-		// returned a connection-lost error instead.
-		log.Warn("broker connection lost; reconnecting")
+		log.Warn("broker connection lost; reconnecting", "err", err)
 		health.SetReady(false)
-		client, err = dialBrokerWithRetry(ctx, cfg.brokerAddr, label, health)
-		if err != nil {
-			break // ctx cancelled while waiting to reconnect
-		}
 	}
-
+	health.SetReady(false)
 	log.Info("shutting down", "processed", stats.Processed.Load(), "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(), "lost", stats.Lost.Load())
+}
+
+// runStatic consumes the partitions mq.AssignPartitions gives this shard
+// until ctx is done (nil) or the connection is lost (the error).
+func runStatic(ctx context.Context, cfg collectorConfig, client *mq.Client, numPartitions int, writer store.Writer, log *slog.Logger, health *healthz.Server, stats *collector.Counters, assigned *metrics.Gauge) error {
+	parts := mq.AssignPartitions(numPartitions, cfg.shardIndex, cfg.shardCount)
+	assigned.Set(float64(len(parts)))
+	if len(parts) == 0 {
+		log.Info("owns zero partitions; idling", "shard_index", cfg.shardIndex, "shard_count", cfg.shardCount, "num_partitions", numPartitions)
+		<-ctx.Done()
+		return nil
+	}
+	log.Info("consuming partitions", "partitions", parts, "topic", cfg.topic, "num_partitions", numPartitions,
+		"shard_index", cfg.shardIndex, "shard_count", cfg.shardCount, "batch_size", cfg.batchSize)
+	var wg sync.WaitGroup
+	errc := make(chan error, len(parts))
+	for _, p := range parts {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			pc := &collector.PartitionConsumer{
+				Consumer: client.NewConsumer(cfg.topic, p, fmt.Sprintf("%s-p%d", cfg.id, p)),
+				Writer:   writer, Log: log.With("partition", p), Health: health, Stats: stats, BatchSize: cfg.batchSize,
+			}
+			if err := pc.Run(ctx); err != nil {
+				errc <- err
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(errc)
+	for err := range errc {
+		return err
+	}
+	return nil
 }

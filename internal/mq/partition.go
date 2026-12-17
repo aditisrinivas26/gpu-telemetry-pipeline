@@ -2,167 +2,294 @@ package mq
 
 import (
 	"context"
-	"sync/atomic"
+	"sort"
+	"sync"
+	"time"
 )
 
-// partition is a single ordered, bounded buffer. Publish blocks (subject to
-// ctx) when the buffer is full, which is how backpressure is applied to
-// producers; there is no unbounded queueing anywhere in the system.
+// DefaultVisibilityTimeout is how long a delivered message may stay
+// unacknowledged before the broker redelivers it (see partition).
+const DefaultVisibilityTimeout = 30 * time.Second
+
+// partition is a single ordered, bounded queue with at-least-once delivery.
 //
-// Ordering: a partition is FIFO for first deliveries - messages are handed
-// to consumers in exactly the order publish enqueued them, and offsets are
-// assigned in that same order (see pubLock). A Nack'd message is requeued
-// at the *tail*, behind anything published since, so redeliveries are the
-// one exception to FIFO; see docs/DESIGN_ANALYSIS.md "FIFO ordering".
+// Every message is in exactly one of two places until it is acknowledged:
+//
+//   - ready: waiting for delivery, FIFO. Its length is what "buffered" and
+//     the capacity bound apply to; Publish blocks while it is full, which is
+//     how backpressure reaches producers.
+//   - inflight: handed to a consumer, waiting for Ack/Nack. If neither
+//     arrives within the visibility timeout - the consumer crashed, hung, or
+//     lost its connection - the message moves back to the *front* of ready
+//     and is redelivered. Before this existed, a consumer that crashed after
+//     fetching a batch lost that batch outright (delivery removed it from the
+//     queue for good).
+//
+// Ordering: first deliveries are strictly FIFO and offsets are assigned in
+// delivery order (both under mu). Redeliveries (Nack or timeout) go to the
+// front of ready, in offset order, so a retried message is not overtaken by
+// newer ones from the same partition - see docs/DESIGN_ANALYSIS.md "FIFO
+// ordering". Delivery is at-least-once: a message whose Ack is lost (e.g.
+// the consumer acked just after the timeout) is delivered twice, which the
+// store's (uuid, metric, timestamp) dedup absorbs.
+//
+// The queue is a mutex-guarded slice rather than a Go channel because its
+// contents must be inspectable without consuming them: replication
+// snapshots and failover need the full set of pending (ready + inflight)
+// messages.
 type partition struct {
-	id int
-	ch chan *Message
+	id       int
+	capacity int // max ready messages before Publish blocks (>= 1)
 
-	// pubLock is a 1-slot semaphore serializing "assign offset, then
-	// enqueue" across concurrent publishers to this partition. Without it,
-	// two publishers could take offsets 5 and 6 and then race on the
-	// channel send, enqueueing 6 before 5 - offsets would then no longer
-	// match delivery order, which breaks the "offset is a per-partition
-	// sequence number" contract Message.Offset documents (and anything
-	// that dedupes or detects gaps by offset). A channel rather than a
-	// sync.Mutex so a publisher waiting for its turn still honors ctx
-	// cancellation and broker close. Contention costs little: concurrent
-	// sends to one channel already serialize on the channel's own lock.
-	pubLock chan struct{}
-	offset  uint64 // guarded by pubLock; read atomically by stats()
+	mu       sync.Mutex
+	ready    []*Message
+	inflight map[uint64]*inflightMsg
+	offset   uint64 // last assigned offset
+	notEmpty chan struct{}
+	notFull  chan struct{}
 
-	delivered int64 // messages handed to a consumer via Next/Fetch
-	acked     int64
-	nacked    int64
-	dropped   int64 // nacked messages that could not be requeued (buffer full)
+	delivered, acked, nacked, redelivered int64
 }
 
-func newPartition(id, bufferSize int) *partition {
-	return &partition{id: id, ch: make(chan *Message, bufferSize), pubLock: make(chan struct{}, 1)}
+type inflightMsg struct {
+	msg      *Message
+	consumer string
+	deadline time.Time
 }
 
-// publish enqueues msg, blocking until there is room, ctx is cancelled, or
-// closed fires.
-func (p *partition) publish(ctx context.Context, msg *Message, closed <-chan struct{}) error {
-	// A plain multi-way select would let a send that happens to find room in
-	// the buffer race against (and sometimes win over) an already-closed
-	// signal, since Go picks pseudo-randomly among ready cases. Checking
-	// closed first, non-blockingly, guarantees that once Close() has
-	// returned, every subsequent publish deterministically observes it.
-	select {
-	case <-closed:
-		return ErrClosed
-	default:
+func newPartition(id, capacity int) *partition {
+	if capacity < 1 {
+		// A capacity-0 queue would block every publish forever (there is
+		// no rendezvous with a waiting consumer as with an unbuffered
+		// channel), so the minimum is 1.
+		capacity = 1
 	}
-
-	select {
-	case p.pubLock <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-closed:
-		return ErrClosed
-	}
-	defer func() { <-p.pubLock }()
-
-	next := atomic.LoadUint64(&p.offset) + 1
-	msg.Offset = next
-	select {
-	case p.ch <- msg:
-		// Only commit the offset once the message is actually enqueued, so
-		// a publish abandoned on ctx/close leaves no gap in the sequence.
-		atomic.StoreUint64(&p.offset, next)
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-closed:
-		return ErrClosed
+	return &partition{
+		id:       id,
+		capacity: capacity,
+		inflight: make(map[uint64]*inflightMsg),
+		notEmpty: make(chan struct{}),
+		notFull:  make(chan struct{}),
 	}
 }
 
-// next dequeues the next message for a consumer, blocking until one is
-// available, ctx is cancelled, or closed fires.
-func (p *partition) next(ctx context.Context, closed <-chan struct{}) (*Message, error) {
-	select {
-	case msg := <-p.ch:
-		atomic.AddInt64(&p.delivered, 1)
-		return msg, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-closed:
-		return nil, ErrClosed
-	}
+// signal wakes every waiter on *ch by closing it and installing a fresh one.
+// Callers hold p.mu.
+func signal(ch *chan struct{}) {
+	close(*ch)
+	*ch = make(chan struct{})
 }
 
-// nextBatch blocks like next for the first message, then drains up to
-// max-1 more that are *already* buffered without waiting for any of them.
-// It never holds a batch open waiting for it to fill: latency at low rates
-// is exactly that of next, while at high rates one call amortizes the
-// per-call cost (an RPC round trip, for a remote consumer) over up to max
-// messages. max <= 1 behaves exactly like next.
-func (p *partition) nextBatch(ctx context.Context, closed <-chan struct{}, max int) ([]*Message, error) {
-	first, err := p.next(ctx, closed)
-	if err != nil {
-		return nil, err
-	}
-	if max <= 1 {
-		return []*Message{first}, nil
-	}
-	batch := make([]*Message, 1, min(max, 1+len(p.ch)))
-	batch[0] = first
-	for len(batch) < max {
+// publish appends msg (assigning its offset), blocking while ready is full,
+// until ctx is done or closed fires. onPublished, if non-nil, runs while
+// the partition lock is still held: replication relies on this so a
+// message's publish op is always sequenced before any ack of it (an ack
+// needs a delivery, which needs this lock).
+func (p *partition) publish(ctx context.Context, msg *Message, closed <-chan struct{}, onPublished func(*Message)) error {
+	p.mu.Lock()
+	for {
 		select {
-		case msg := <-p.ch:
-			batch = append(batch, msg)
+		case <-closed:
+			p.mu.Unlock()
+			return ErrClosed
 		default:
-			atomic.AddInt64(&p.delivered, int64(len(batch)-1))
-			return batch, nil
 		}
+		if len(p.ready) < p.capacity {
+			p.offset++
+			msg.Offset = p.offset
+			p.ready = append(p.ready, msg)
+			if onPublished != nil {
+				onPublished(msg)
+			}
+			signal(&p.notEmpty)
+			p.mu.Unlock()
+			return nil
+		}
+		wait := p.notFull
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-closed:
+			return ErrClosed
+		}
+		p.mu.Lock()
 	}
-	atomic.AddInt64(&p.delivered, int64(len(batch)-1))
+}
+
+// restore inserts already-offset messages (from a replication snapshot or a
+// failover promotion) into ready, ignoring capacity, and advances offset.
+func (p *partition) restore(msgs []*Message, lastOffset uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sort.Slice(msgs, func(i, j int) bool { return msgs[i].Offset < msgs[j].Offset })
+	p.ready = append(p.ready, msgs...)
+	if lastOffset > p.offset {
+		p.offset = lastOffset
+	}
+	if len(msgs) > 0 {
+		signal(&p.notEmpty)
+	}
+}
+
+// nextBatch blocks until at least one message is ready (or ctx/closed), then
+// delivers up to max of them - without waiting for more to arrive - and
+// records each as in flight to consumer until now+visibility.
+func (p *partition) nextBatch(ctx context.Context, closed <-chan struct{}, max int, consumer string, visibility time.Duration) ([]*Message, error) {
+	if max < 1 {
+		max = 1
+	}
+	p.mu.Lock()
+	for len(p.ready) == 0 {
+		wait := p.notEmpty
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-closed:
+			return nil, ErrClosed
+		}
+		p.mu.Lock()
+	}
+	n := min(max, len(p.ready))
+	batch := make([]*Message, n)
+	copy(batch, p.ready[:n])
+	// Re-slice from a copy so the backing array doesn't pin delivered
+	// messages forever.
+	p.ready = append([]*Message(nil), p.ready[n:]...)
+	deadline := time.Now().Add(visibility)
+	for _, m := range batch {
+		p.inflight[m.Offset] = &inflightMsg{msg: m, consumer: consumer, deadline: deadline}
+	}
+	p.delivered += int64(n)
+	signal(&p.notFull)
+	p.mu.Unlock()
 	return batch, nil
 }
 
-func (p *partition) ack(n int) {
-	atomic.AddInt64(&p.acked, int64(n))
+// ack completes the given in-flight offsets. Offsets that aren't in flight
+// (already acked, or redelivered and acked by someone else) are ignored:
+// at-least-once delivery means a late ack is normal, not an error. It
+// returns how many were actually completed.
+func (p *partition) ack(offsets []uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, o := range offsets {
+		if _, ok := p.inflight[o]; ok {
+			delete(p.inflight, o)
+			n++
+		}
+	}
+	p.acked += int64(n)
+	return n
 }
 
-// nack records a failed delivery and makes a best-effort attempt to requeue
-// the message for redelivery. If the buffer is full the message is counted
-// as dropped rather than blocking indefinitely (a nack must never be able to
-// deadlock the caller). The requeued message keeps its original Offset, so
-// a consumer can recognize it as a redelivery.
-func (p *partition) nack(msg *Message) {
-	atomic.AddInt64(&p.nacked, 1)
-	select {
-	case p.ch <- msg:
-	default:
-		atomic.AddInt64(&p.dropped, 1)
+// nack returns the given in-flight offsets to the front of ready for
+// immediate redelivery. Unknown offsets are ignored.
+func (p *partition) nack(offsets []uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var back []*Message
+	for _, o := range offsets {
+		if f, ok := p.inflight[o]; ok {
+			delete(p.inflight, o)
+			back = append(back, f.msg)
+		}
 	}
+	p.nacked += int64(len(back))
+	p.requeueFrontLocked(back)
+	return len(back)
+}
+
+// expire redelivers every in-flight message whose deadline has passed.
+func (p *partition) expire(now time.Time) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var back []*Message
+	for o, f := range p.inflight {
+		if now.After(f.deadline) {
+			delete(p.inflight, o)
+			back = append(back, f.msg)
+		}
+	}
+	p.redelivered += int64(len(back))
+	p.requeueFrontLocked(back)
+	return len(back)
+}
+
+// releaseConsumer immediately redelivers everything in flight to consumer -
+// used when a consumer-group member leaves or its lease expires, so its
+// batch doesn't wait out the full visibility timeout.
+func (p *partition) releaseConsumer(consumer string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var back []*Message
+	for o, f := range p.inflight {
+		if f.consumer == consumer {
+			delete(p.inflight, o)
+			back = append(back, f.msg)
+		}
+	}
+	p.redelivered += int64(len(back))
+	p.requeueFrontLocked(back)
+	return len(back)
+}
+
+func (p *partition) requeueFrontLocked(back []*Message) {
+	if len(back) == 0 {
+		return
+	}
+	sort.Slice(back, func(i, j int) bool { return back[i].Offset < back[j].Offset })
+	p.ready = append(back, p.ready...)
+	signal(&p.notEmpty)
+}
+
+// pending returns every unacknowledged message (ready + in flight) in offset
+// order, plus the last assigned offset: exactly the state a standby needs to
+// take over without losing anything.
+func (p *partition) pending() ([]*Message, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*Message, 0, len(p.ready)+len(p.inflight))
+	out = append(out, p.ready...)
+	for _, f := range p.inflight {
+		out = append(out, f.msg)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Offset < out[j].Offset })
+	return out, p.offset
 }
 
 // Stats is a point-in-time snapshot of a partition's counters, useful for
-// observability/debugging - and the queue-depth signal (Buffered) an
-// autoscaler would key off (see docs/DESIGN_ANALYSIS.md "Dynamic scaling").
+// observability - and the queue-depth signal (Buffered) an autoscaler keys
+// off (see docs/DESIGN_ANALYSIS.md "Dynamic scaling").
 type Stats struct {
-	Partition int
-	Buffered  int
-	Capacity  int
-	Published uint64 // highest offset enqueued (offsets are gapless, so = count)
-	Delivered int64
-	Acked     int64
-	Nacked    int64
-	Dropped   int64
+	Partition   int
+	Buffered    int    // ready, not yet delivered (includes redeliveries)
+	InFlight    int    // delivered, awaiting Ack/Nack
+	Capacity    int    // max Buffered before publishers block
+	Published   uint64 // highest offset assigned (offsets are gapless)
+	Delivered   int64  // deliveries, including redeliveries
+	Acked       int64
+	Nacked      int64
+	Redelivered int64 // visibility-timeout or consumer-release redeliveries
+	Dropped     int64 // always 0 since in-flight tracking; kept for compatibility
 }
 
 func (p *partition) stats() Stats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return Stats{
-		Partition: p.id,
-		Buffered:  len(p.ch),
-		Capacity:  cap(p.ch),
-		Published: atomic.LoadUint64(&p.offset),
-		Delivered: atomic.LoadInt64(&p.delivered),
-		Acked:     atomic.LoadInt64(&p.acked),
-		Nacked:    atomic.LoadInt64(&p.nacked),
-		Dropped:   atomic.LoadInt64(&p.dropped),
+		Partition:   p.id,
+		Buffered:    len(p.ready),
+		InFlight:    len(p.inflight),
+		Capacity:    p.capacity,
+		Published:   p.offset,
+		Delivered:   p.delivered,
+		Acked:       p.acked,
+		Nacked:      p.nacked,
+		Redelivered: p.redelivered,
 	}
 }

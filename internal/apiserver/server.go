@@ -14,6 +14,7 @@ package apiserver
 import (
 	"net/http"
 
+	"gputelemetry/internal/metrics"
 	"gputelemetry/internal/store"
 )
 
@@ -44,6 +45,21 @@ func WithBearerAuth(v TokenVerifier) Option {
 	return func(s *server) { s.bearer = v }
 }
 
+// WithIngestClientCert makes the internal ingest endpoint require a
+// verified TLS client certificate (mutual TLS). With internal TLS enabled
+// this is what authenticates collectors (and api standbys forwarding
+// writes): the endpoint is no longer protected only by NetworkPolicy.
+func WithIngestClientCert(required bool) Option {
+	return func(s *server) { s.ingestNeedsCert = required }
+}
+
+// WithMetrics records per-route request counts and latencies into reg and
+// serves reg at GET /metrics (unauthenticated, like the probes; restrict it
+// with networkPolicy in production).
+func WithMetrics(reg *metrics.Registry) Option {
+	return func(s *server) { s.metrics = reg }
+}
+
 // New builds the HTTP handler for the API gateway. reader serves the public
 // query endpoints; writer backs the internal ingest endpoint collectors
 // call. Both are typically the same *store.MemoryStore instance. apiKey,
@@ -66,7 +82,12 @@ func New(reader store.Reader, writer store.Writer, apiKey string, opts ...Option
 	mux.HandleFunc("POST "+pathIngest, s.ingest) // internal, not behind auth - see requireAuth's doc comment
 	mux.HandleFunc("GET "+pathHealthz, s.healthz)
 	mux.HandleFunc("GET "+pathLivez, s.livez)
-	return withRequestLogging(mux)
+	var h http.Handler = mux
+	if s.metrics != nil {
+		mux.Handle("GET /metrics", s.metrics.Handler())
+		h = withMetrics(s.metrics, h)
+	}
+	return withRequestLogging(h)
 }
 
 type server struct {
@@ -74,4 +95,7 @@ type server struct {
 	writer store.Writer
 	ready  func() bool
 	bearer TokenVerifier
+
+	ingestNeedsCert bool
+	metrics         *metrics.Registry
 }

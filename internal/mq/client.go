@@ -2,6 +2,7 @@ package mq
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -19,11 +20,30 @@ type Client struct {
 
 // Dial connects to a Server listening at addr.
 func Dial(addr string) (*Client, error) {
-	c, err := rpc.Dial("tcp", addr)
+	return DialTLS(addr, nil)
+}
+
+// DialTLS connects over TLS when cfg is non-nil (plain TCP otherwise), with
+// a 5s connect timeout.
+func DialTLS(addr string, cfg *tls.Config) (*Client, error) {
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	var conn net.Conn
+	var err error
+	if cfg != nil {
+		conn, err = tls.DialWithDialer(d, "tcp", addr, cfg)
+	} else {
+		conn, err = d.Dial("tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &Client{rpc: c}, nil
+	return &Client{rpc: rpc.NewClient(conn)}, nil
+}
+
+// CallRaw invokes an arbitrary RPC method on the server (used by the
+// replication follower for the "Replication.*" service).
+func (c *Client) CallRaw(ctx context.Context, method string, args, reply any) error {
+	return c.call(ctx, method, args, reply)
 }
 
 // Close closes the underlying connection. Any blocked Fetch/Publish calls
@@ -52,6 +72,13 @@ func (c *Client) Close() error { return c.rpc.Close() }
 // originally did - misses all of those first-failure cases.
 func IsConnectionLost(err error) bool {
 	if errors.Is(err, rpc.ErrShutdown) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	// A standby (or a leader that just lost its lease) answers every client
+	// call with ErrNotLeader: the connection is alive but pointless, and
+	// the only fix is the same as for a dead one - redial through the
+	// Service, which routes to the current leader.
+	if isServerErr(err, ErrNotLeader) {
 		return true
 	}
 	var opErr *net.OpError
@@ -95,17 +122,50 @@ func (c *Client) PublishBatch(ctx context.Context, topic string, msgs []KeyValue
 }
 
 // IsDraining reports whether err is the broker refusing a publish because
-// it is shutting down (ErrDraining). net/rpc flattens server-side errors to
-// rpc.ServerError strings, so this compares text, not identity.
-func IsDraining(err error) bool {
+// it is shutting down (ErrDraining).
+func IsDraining(err error) bool { return isServerErr(err, ErrDraining) }
+
+// IsNotAssigned reports a group fetch for a partition the member no longer
+// owns (refresh the assignment via Heartbeat).
+func IsNotAssigned(err error) bool { return isServerErr(err, ErrNotAssigned) }
+
+// IsUnknownMember reports that the member must rejoin its group.
+func IsUnknownMember(err error) bool { return isServerErr(err, ErrUnknownMember) }
+
+// isServerErr matches target either directly or as the rpc.ServerError
+// string net/rpc flattens server-side errors into.
+func isServerErr(err, target error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrDraining) {
+	if errors.Is(err, target) {
 		return true
 	}
 	var se rpc.ServerError
-	return errors.As(err, &se) && string(se) == ErrDraining.Error()
+	return errors.As(err, &se) && string(se) == target.Error()
+}
+
+// JoinGroup joins (or rejoins) a consumer group for topic and returns the
+// member's assignment. session is how long the member may go without a
+// Heartbeat before the broker reassigns its partitions.
+func (c *Client) JoinGroup(ctx context.Context, group, topic, member string, session time.Duration) (int64, []int, error) {
+	var reply GroupReply
+	err := c.call(ctx, "Broker.JoinGroup", JoinArgs{Group: group, Topic: topic, Member: member, SessionMillis: session.Milliseconds()}, &reply)
+	return reply.Generation, reply.Partitions, err
+}
+
+// Heartbeat renews the member's lease and returns its current assignment.
+func (c *Client) Heartbeat(ctx context.Context, group, member string) (int64, []int, error) {
+	var reply GroupReply
+	err := c.call(ctx, "Broker.Heartbeat", HeartbeatArgs{Group: group, Member: member}, &reply)
+	return reply.Generation, reply.Partitions, err
+}
+
+// LeaveGroup leaves the group; the broker redelivers anything the member
+// still had in flight.
+func (c *Client) LeaveGroup(ctx context.Context, group, member string) error {
+	var reply AckReply
+	return c.call(ctx, "Broker.LeaveGroup", LeaveArgs{Group: group, Member: member}, &reply)
 }
 
 // EnsureTopic discovers (creating if necessary) a topic's partition count.
@@ -135,6 +195,15 @@ type RemoteConsumer struct {
 	topic      string
 	partition  int
 	consumerID string
+	group      string
+	generation int64
+}
+
+// NewGroupConsumer returns a consumer for one partition of topic on behalf
+// of group member (as assigned in generation); its fetches are fenced to
+// that assignment.
+func (c *Client) NewGroupConsumer(topic string, partition int, group, member string, generation int64) *RemoteConsumer {
+	return &RemoteConsumer{client: c, topic: topic, partition: partition, consumerID: member, group: group, generation: generation}
 }
 
 // Partition returns the partition index this consumer is bound to.
@@ -192,7 +261,7 @@ func (rc *RemoteConsumer) Next(ctx context.Context) (*Message, error) {
 			return nil, context.DeadlineExceeded
 		}
 		var reply FetchReply
-		args := FetchArgs{Topic: rc.topic, Partition: rc.partition, ConsumerID: rc.consumerID, TimeoutMillis: timeout.Milliseconds()}
+		args := FetchArgs{Topic: rc.topic, Partition: rc.partition, ConsumerID: rc.consumerID, TimeoutMillis: timeout.Milliseconds(), Group: rc.group, Generation: rc.generation}
 		if err := rc.client.call(ctx, "Broker.Fetch", args, &reply); err != nil {
 			return nil, err
 		}
@@ -224,7 +293,7 @@ func (rc *RemoteConsumer) NextBatch(ctx context.Context, max int) ([]*Message, e
 			return nil, context.DeadlineExceeded
 		}
 		var reply FetchBatchReply
-		args := FetchBatchArgs{Topic: rc.topic, Partition: rc.partition, ConsumerID: rc.consumerID, TimeoutMillis: timeout.Milliseconds(), MaxMessages: max}
+		args := FetchBatchArgs{Topic: rc.topic, Partition: rc.partition, ConsumerID: rc.consumerID, TimeoutMillis: timeout.Milliseconds(), MaxMessages: max, Group: rc.group, Generation: rc.generation}
 		if err := rc.client.call(ctx, "Broker.FetchBatch", args, &reply); err != nil {
 			return nil, err
 		}
@@ -251,7 +320,7 @@ func (rc *RemoteConsumer) AckBatch(ctx context.Context, msgs []*Message) error {
 		return nil
 	}
 	var reply AckReply
-	return rc.client.call(ctx, "Broker.AckBatch", AckBatchArgs{Topic: rc.topic, Partition: rc.partition, Count: len(msgs)}, &reply)
+	return rc.client.call(ctx, "Broker.AckBatch", AckBatchArgs{Topic: rc.topic, Partition: rc.partition, Offsets: offsetsOf(msgs)}, &reply)
 }
 
 // NackBatch reports every message in msgs as failed in one round trip; the
@@ -264,12 +333,8 @@ func (rc *RemoteConsumer) NackBatch(ctx context.Context, msgs []*Message, cause 
 	if cause != nil {
 		reason = cause.Error()
 	}
-	fm := make([]FetchedMessage, len(msgs))
-	for i, m := range msgs {
-		fm[i] = FetchedMessage{Key: m.Key, Value: m.Value, Offset: m.Offset}
-	}
 	var reply NackReply
-	return rc.client.call(ctx, "Broker.NackBatch", NackBatchArgs{Topic: rc.topic, Partition: rc.partition, Messages: fm, Reason: reason}, &reply)
+	return rc.client.call(ctx, "Broker.NackBatch", NackBatchArgs{Topic: rc.topic, Partition: rc.partition, Offsets: offsetsOf(msgs), Reason: reason}, &reply)
 }
 
 // Ack confirms successful processing of msg.
@@ -287,6 +352,6 @@ func (rc *RemoteConsumer) Nack(ctx context.Context, msg *Message, cause error) e
 		reason = cause.Error()
 	}
 	var reply NackReply
-	args := NackArgs{Topic: rc.topic, Partition: msg.Partition, Offset: msg.Offset, Key: msg.Key, Value: msg.Value, Reason: reason}
+	args := NackArgs{Topic: rc.topic, Partition: msg.Partition, Offset: msg.Offset, Reason: reason}
 	return rc.client.call(ctx, "Broker.Nack", args, &reply)
 }

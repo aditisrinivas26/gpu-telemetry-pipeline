@@ -114,3 +114,36 @@ func TestPutAll(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPageWalksEveryEntryOnce(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	for _, g := range []string{"c", "a", "b"} {
+		_ = s.PutBatch(ctx, batchOf(g, 7, base))
+	}
+	seen := map[string]int{}
+	cursor, pages := "", 0
+	for {
+		page, next, done := s.Page(cursor, 4)
+		pages++
+		for _, e := range page {
+			seen[e.UUID+e.Timestamp.String()]++
+		}
+		if done {
+			break
+		}
+		cursor = next
+	}
+	if len(seen) != 21 || pages != 6 {
+		t.Fatalf("paged %d distinct entries in %d pages, want 21 in 6", len(seen), pages)
+	}
+	for k, n := range seen {
+		if n != 1 {
+			t.Fatalf("%s seen %d times", k, n)
+		}
+	}
+	if page, _, done := NewMemoryStore().Page("", 10); len(page) != 0 || !done {
+		t.Fatal("empty store page")
+	}
+}

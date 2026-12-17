@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,8 +19,11 @@ import (
 
 	"gputelemetry/internal/healthz"
 	"gputelemetry/internal/logging"
+	"gputelemetry/internal/metrics"
 	"gputelemetry/internal/mq"
 	"gputelemetry/internal/telemetry"
+	"gputelemetry/internal/tlsutil"
+	"gputelemetry/internal/version"
 )
 
 // validateShardCount enforces the documented range for --shard-count: at
@@ -50,7 +54,7 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string, health *health
 	backoff := initialBackoff
 	attempt := 0
 	for {
-		client, err := mq.Dial(addr)
+		client, err := mq.DialTLS(addr, brokerTLS)
 		if err == nil {
 			return client, nil
 		}
@@ -74,24 +78,43 @@ func dialBrokerWithRetry(ctx context.Context, addr, label string, health *health
 	}
 }
 
+// brokerTLS is the client TLS configuration for the broker (nil =
+// plaintext), set from the --tls-* flags.
+var brokerTLS *tls.Config
+
 func main() {
 	var (
-		csvPath    = flag.String("csv", "data/dcgm_metrics_20261216_current_date.csv", "path to the DCGM telemetry CSV to stream")
-		brokerAddr = flag.String("broker-addr", "localhost:9090", "address of the mq broker (see cmd/collector --role=broker)")
-		topic      = flag.String("topic", "gpu-telemetry", "mq topic to publish to")
-		interval   = flag.Duration("interval", time.Second, "delay between successive rows")
-		shardIndex = flag.Int("shard-index", 0, "this streamer instance's shard index [0, shard-count)")
-		shardCount = flag.Int("shard-count", 1, "total number of streamer instances sharing the CSV (max 10)")
-		streamerID = flag.String("streamer-id", "", "identifier for this streamer instance (defaults to hostname)")
-		healthAddr = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
-		loop       = flag.Bool("loop", true, "wrap back to the start of the CSV once the end is reached, simulating an unending stream; false makes one pass over the shard's rows and exits")
-		logLevel   = flag.String("log-level", "info", logging.FlagUsage)
-		progress   = flag.Duration("progress-interval", 30*time.Second, "log an INFO progress summary (published count and rate) this often (0 disables)")
+		csvPath     = flag.String("csv", "data/dcgm_metrics_20261216_current_date.csv", "path to the DCGM telemetry CSV to stream")
+		brokerAddr  = flag.String("broker-addr", "localhost:9090", "address of the mq broker (see cmd/collector --role=broker)")
+		topic       = flag.String("topic", "gpu-telemetry", "mq topic to publish to")
+		interval    = flag.Duration("interval", time.Second, "delay between successive rows")
+		shardIndex  = flag.Int("shard-index", 0, "this streamer instance's shard index [0, shard-count)")
+		shardCount  = flag.Int("shard-count", 1, "total number of streamer instances sharing the CSV (max 10)")
+		streamerID  = flag.String("streamer-id", "", "identifier for this streamer instance (defaults to hostname)")
+		healthAddr  = flag.String("health-addr", "", "if set, serve GET /healthz (readiness) and GET /livez (liveness) on this address")
+		loop        = flag.Bool("loop", true, "wrap back to the start of the CSV once the end is reached, simulating an unending stream; false makes one pass over the shard's rows and exits")
+		logLevel    = flag.String("log-level", "info", logging.FlagUsage)
+		progress    = flag.Duration("progress-interval", 30*time.Second, "log an INFO progress summary (published count and rate) this often (0 disables)")
+		source      = flag.String("source", "csv", `"csv" replays --csv; "dcgm" scrapes a real NVIDIA dcgm-exporter (--dcgm-url) every --scrape-interval`)
+		dcgmURL     = flag.String("dcgm-url", "http://localhost:9400/metrics", "--source=dcgm: dcgm-exporter metrics URL (in Kubernetes typically http://$(NODE_IP):9400/metrics from a DaemonSet)")
+		scrapeEvery = flag.Duration("scrape-interval", 10*time.Second, "--source=dcgm: how often to scrape the exporter")
+		showVersion = flag.Bool("version", false, "print the version and exit")
 	)
+	tlsFiles := tlsutil.RegisterFlags(flag.CommandLine)
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 
 	if _, err := logging.Setup(*logLevel); err != nil {
 		slog.Error("invalid --log-level", "err", err)
+		os.Exit(1)
+	}
+
+	var tlsErr error
+	if brokerTLS, tlsErr = tlsutil.Client(*tlsFiles); tlsErr != nil {
+		slog.Error("invalid TLS configuration", "err", tlsErr)
 		os.Exit(1)
 	}
 
@@ -119,6 +142,17 @@ func main() {
 		*streamerID = host
 	}
 	log := slog.With("component", "streamer", "streamer_id", *streamerID)
+
+	reg := metrics.New()
+	health.Handle("GET /metrics", reg.Handler())
+	if *source == "dcgm" {
+		runDCGM(ctx, log, health, reg, *brokerAddr, *topic, *dcgmURL, *scrapeEvery)
+		return
+	}
+	if *source != "csv" {
+		log.Error("invalid --source (want csv or dcgm)", "source", *source)
+		os.Exit(1)
+	}
 
 	result, err := telemetry.LoadCSV(*csvPath)
 	if err != nil {
@@ -167,6 +201,9 @@ func main() {
 	// manually restarted (confirmed live: 283k log lines in 5s against a
 	// collector hitting the equivalent case - see docs/K8S_E2E_REPORT_2.md).
 	var published, failed, drainDropped atomic.Int64
+	reg.NewCounterFunc("gpu_telemetry_streamer_published_total", "Rows published.", func() float64 { return float64(published.Load()) })
+	reg.NewCounterFunc("gpu_telemetry_streamer_publish_failures_total", "Publish attempts that failed.", func() float64 { return float64(failed.Load()) })
+	reg.NewCounterFunc("gpu_telemetry_streamer_dropped_while_draining_total", "Rows dropped while the broker was draining.", func() float64 { return float64(drainDropped.Load()) })
 	var lastPublished int64
 	prog := logging.StartProgress(log, *progress, "streamer progress", func(elapsed time.Duration) []any {
 		p := published.Load()
@@ -250,4 +287,75 @@ func main() {
 		os.Exit(1)
 	}
 	log.Info("shutting down", "published", published.Load())
+}
+
+// runDCGM is the production source: scrape a dcgm-exporter every interval
+// and publish every DCGM_FI_* sample in one PublishBatch (chunked to
+// mq.MaxBatchMessages). Each scrape is one consistent snapshot of the node's
+// GPUs; a failed scrape or publish is logged and retried on the next tick
+// (telemetry is periodic - the next scrape supersedes a missed one), while a
+// lost broker connection triggers the usual reconnect.
+func runDCGM(ctx context.Context, log *slog.Logger, health *healthz.Server, reg *metrics.Registry, brokerAddr, topic, url string, every time.Duration) {
+	scrapes := reg.NewCounter("gpu_telemetry_streamer_scrapes_total", "dcgm-exporter scrapes, by result.", "result")
+	published := reg.NewCounter("gpu_telemetry_streamer_published_total", "Rows published.")
+	scrapeSeconds := reg.NewHistogram("gpu_telemetry_streamer_scrape_seconds", "dcgm-exporter scrape latency.", metrics.DefaultLatencyBuckets)
+	httpc := telemetry.NewScrapeClient(every, nil)
+	log.Info("streaming from dcgm-exporter", "url", url, "scrape_interval", every, "broker_addr", brokerAddr, "topic", topic)
+
+	client, err := dialBrokerWithRetry(ctx, brokerAddr, "streamer", health)
+	if err != nil {
+		return
+	}
+	health.SetReady(true)
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		health.Beat()
+		start := time.Now()
+		rows, skipped, err := telemetry.ScrapeDCGMExporter(ctx, httpc, url)
+		scrapeSeconds.Observe(time.Since(start).Seconds())
+		if err != nil {
+			scrapes.Inc("error")
+			log.Warn("dcgm-exporter scrape failed", "url", url, "err", err)
+		} else {
+			scrapes.Inc("ok")
+			if skipped > 0 {
+				log.Debug("skipped unparseable exporter lines", "skipped", skipped)
+			}
+			for len(rows) > 0 {
+				n := min(len(rows), mq.MaxBatchMessages)
+				batch := make([]mq.KeyValue, 0, n)
+				for _, row := range rows[:n] {
+					if data, err := row.Encode(); err == nil {
+						batch = append(batch, mq.KeyValue{Key: row.Hostname + "/" + row.GPUID, Value: data})
+					}
+				}
+				rows = rows[n:]
+				sent, err := client.PublishBatch(ctx, topic, batch)
+				published.Add(float64(sent))
+				if err != nil {
+					if ctx.Err() != nil {
+						break
+					}
+					log.Warn("publish failed", "err", err)
+					if mq.IsConnectionLost(err) {
+						_ = client.Close()
+						health.SetReady(false)
+						if client, err = dialBrokerWithRetry(ctx, brokerAddr, "streamer", health); err != nil {
+							return
+						}
+						health.SetReady(true)
+					}
+					break
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+			log.Info("shutting down")
+			return
+		case <-t.C:
+		}
+	}
 }

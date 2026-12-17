@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,6 +35,13 @@ type HTTPWriter struct {
 // NewHTTPWriter returns a Writer that pushes to baseURL (e.g.
 // "http://gpu-telemetry-api:8080").
 func NewHTTPWriter(baseURL string, timeout time.Duration) *HTTPWriter {
+	return NewHTTPWriterTLS(baseURL, timeout, nil)
+}
+
+// NewHTTPWriterTLS is NewHTTPWriter with a TLS client configuration (for an
+// https:// baseURL; tlsCfg presents the client certificate the api's
+// ingest endpoint requires when internal TLS is on).
+func NewHTTPWriterTLS(baseURL string, timeout time.Duration, tlsCfg *tls.Config) *HTTPWriter {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -47,6 +55,14 @@ func NewHTTPWriter(baseURL string, timeout time.Duration) *HTTPWriter {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 64
 	transport.MaxIdleConnsPerHost = 32
+	if tlsCfg != nil {
+		// Clone: an HTTP/2-capable Transport appends "h2" to its
+		// TLSClientConfig.NextProtos in place, which would silently change
+		// the caller's shared config for every other client using it
+		// (found by TestIngestRequiresClientCertWithTLS: a later HTTP/1-only
+		// client then negotiated h2 and choked on the frames).
+		transport.TLSClientConfig = tlsCfg.Clone()
+	}
 	return &HTTPWriter{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		client:  &http.Client{Timeout: timeout, Transport: transport},

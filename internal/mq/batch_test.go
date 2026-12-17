@@ -341,14 +341,18 @@ func TestCancelledFetchLosesMessageButDeadlineFetchDoesNot(t *testing.T) {
 	}
 }
 
-// TestCrashedConsumerBatchIsNotRedelivered pins the documented crash
-// semantics: the broker has no in-flight/visibility-timeout tracking, so a
-// batch fetched by a consumer that then dies without Ack or Nack is gone -
-// delivered, never redelivered. Graceful shutdown avoids this (consumers
-// finish their batch); a crash does not. If a visibility timeout is ever
-// added, this test should flip to asserting redelivery.
-func TestCrashedConsumerBatchIsNotRedelivered(t *testing.T) {
-	server, broker := startTestServer(t)
+// TestCrashedConsumerBatchIsRedelivered: a consumer fetches a batch and
+// dies without Ack or Nack. Once the visibility timeout passes, the broker
+// redelivers the batch to another consumer - same offsets, nothing lost.
+// (Before in-flight tracking existed, this batch was simply gone.)
+func TestCrashedConsumerBatchIsRedelivered(t *testing.T) {
+	broker := NewBroker(WithVisibilityTimeout(300 * time.Millisecond))
+	server, err := Listen("127.0.0.1:0", broker, 1, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	defer broker.Close()
 	bg := context.Background()
 	topic, _ := broker.EnsureTopic("crash", 1, 16)
 	for i := 0; i < 3; i++ {
@@ -362,18 +366,81 @@ func TestCrashedConsumerBatchIsNotRedelivered(t *testing.T) {
 		t.Fatalf("fetch: %d %v", len(got), err)
 	}
 	_ = crashing.Close() // "crash": no Ack, no Nack
+	if st := topic.Stats()[0]; st.InFlight != 3 || st.Buffered != 0 {
+		t.Fatalf("after crash: %+v", st)
+	}
 
 	survivor, err := Dial(server.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer survivor.Close()
-	ctx, cancel := context.WithTimeout(bg, fetchReplyGrace+300*time.Millisecond)
+	c2 := survivor.NewConsumer("crash", 0, "c2")
+	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
 	defer cancel()
-	if _, err := survivor.NewConsumer("crash", 0, "c2").NextBatch(ctx, 10); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected no redelivery after a consumer crash (documented limitation), got %v", err)
+	got, err := c2.NextBatch(ctx, 10)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("expected the crashed consumer's batch to be redelivered: %d, %v", len(got), err)
 	}
-	if st := topic.Stats()[0]; st.Delivered != 3 || st.Acked != 0 || st.Buffered != 0 {
+	for i, m := range got {
+		if m.Offset != uint64(i+1) {
+			t.Fatalf("redelivered out of order: %+v", got)
+		}
+	}
+	if err := c2.AckBatch(bg, got); err != nil {
+		t.Fatal(err)
+	}
+	if st := topic.Stats()[0]; st.Redelivered != 3 || st.Acked != 3 || st.InFlight != 0 || st.Buffered != 0 {
 		t.Fatalf("stats: %+v", st)
+	}
+}
+
+// TestLateAckAfterRedeliveryIsHarmless: at-least-once means a slow consumer
+// can ack after its message was already redelivered and acked by someone
+// else; the late ack must be a no-op, not an error or a double count.
+func TestLateAckAfterRedeliveryIsHarmless(t *testing.T) {
+	b := NewBroker(WithVisibilityTimeout(50 * time.Millisecond))
+	defer b.Close()
+	topic, _ := b.CreateTopic("t", 1, 4)
+	bg := context.Background()
+	_, _ = topic.PublishToPartition(bg, 0, "k", []byte("v"))
+	slow, _ := topic.Subscribe(0, "slow")
+	m1, _ := slow.Next(bg)
+	fast, _ := topic.Subscribe(0, "fast")
+	ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+	defer cancel()
+	m2, err := fast.Next(ctx) // waits for the redelivery
+	if err != nil || m2.Offset != m1.Offset {
+		t.Fatalf("redelivery: %+v %v", m2, err)
+	}
+	fast.Ack(m2)
+	slow.Ack(m1) // late
+	if st := topic.Stats()[0]; st.Acked != 1 || st.InFlight != 0 {
+		t.Fatalf("late ack miscounted: %+v", st)
+	}
+}
+
+// TestNackRedeliversAtFrontInOrder: a Nacked batch goes back ahead of newer
+// messages, in offset order, so a retry isn't overtaken.
+func TestNackRedeliversAtFrontInOrder(t *testing.T) {
+	b := NewBroker()
+	defer b.Close()
+	topic, _ := b.CreateTopic("t", 1, 16)
+	bg := context.Background()
+	for i := 0; i < 3; i++ {
+		_, _ = topic.PublishToPartition(bg, 0, "k", []byte{byte(i)})
+	}
+	c, _ := topic.Subscribe(0, "c")
+	first, _ := c.NextBatch(bg, 2)                         // offsets 1,2
+	_, _ = topic.PublishToPartition(bg, 0, "k", []byte{9}) // offset 4
+	c.Nack(first[1], nil)
+	c.Nack(first[0], nil)
+	got, _ := c.NextBatch(bg, 10)
+	var offs []uint64
+	for _, m := range got {
+		offs = append(offs, m.Offset)
+	}
+	if fmt.Sprint(offs) != "[1 2 3 4]" {
+		t.Fatalf("delivery order after nack = %v, want [1 2 3 4]", offs)
 	}
 }

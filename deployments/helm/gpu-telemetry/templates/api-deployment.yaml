@@ -1,4 +1,6 @@
-{{- if not .Values.blueGreen.routerOnly }}
+{{- if and (not .Values.blueGreen.routerOnly) (not .Values.api.ha.enabled) }}
+# Single api replica (the default). With api.ha.enabled the api runs as a
+# StatefulSet instead (api-statefulset.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,185 +9,15 @@ metadata:
     {{- include "gpu-telemetry.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
 spec:
-  replicas: {{ .Values.api.replicaCount }}
+  replicas: 1
   {{- if .Values.api.persistence.enabled }}
   strategy:
-    type: Recreate # see api-pvc.yaml: a ReadWriteOnce volume can't attach
-    # to a new pod until the old one releases it, so a rolling update
-    # would otherwise leave the new pod stuck Pending indefinitely.
+    type: Recreate # a ReadWriteOnce volume can't attach to two pods at once
   {{- end }}
   selector:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: api
   template:
-    metadata:
-      {{- if .Values.api.envoy.enabled }}
-      annotations:
-        # Roll the pod when the Envoy config changes (it's read at start).
-        checksum/envoy: {{ include (print $.Template.BasePath "/envoy-configmap.yaml") . | sha256sum }}
-      {{- end }}
-      # No checksum/config annotation for the shared ConfigMap: cmd/api
-      # takes no envFrom from it (its settings are all CLI flags rendered
-      # below), so a ConfigMap-only change has nothing to apply here.
-      labels:
-        {{- include "gpu-telemetry.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: api
-        {{- include "gpu-telemetry.slotLabel" . | nindent 8 }}
-    spec:
-      # Graceful shutdown (cmd/api serve): fail readiness, keep serving for
-      # drainDelaySeconds while the pod leaves the Service's endpoints,
-      # drain in-flight requests for up to shutdownTimeoutSeconds, then
-      # fsync+close the WAL. The grace period must cover both (enforced at
-      # render time), or the kubelet's SIGKILL would cut the WAL close off.
-      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
-      # The distroless nonroot runtime image runs as uid/gid 65532 (see
-      # deployments/docker/Dockerfile.api); with persistence, fsGroup makes
-      # the freshly provisioned (root-owned) PVC writable for the WAL.
-      securityContext:
-        {{- include "gpu-telemetry.podSecurityContext" (dict "root" . "fsGroup" .Values.api.persistence.enabled) | nindent 8 }}
-      containers:
-        - name: api
-          image: "{{ include "gpu-telemetry.image" (dict "image" .Values.api.image "global" .Values.global) }}"
-          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
-          env:
-            # Soft memory limit for Go's GC = the container's hard limit
-            # (in bytes), so the GC collects before the kernel OOM-kills.
-            - name: GOMEMLIMIT
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.memory
-            {{- if .Values.api.auth.enabled }}
-            - name: API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "gpu-telemetry.fullname" . }}-api-auth
-                  key: api-key
-            {{- end }}
-          args:
-            - --addr=:{{ .Values.api.port }}
-            - --max-samples-per-gpu={{ .Values.api.maxSamplesPerGPU }}
-            - --log-level={{ .Values.pipeline.logLevel }}
-            - --drain-delay={{ .Values.api.drainDelaySeconds }}s
-            - --shutdown-timeout={{ .Values.api.shutdownTimeoutSeconds }}s
-            {{- if .Values.api.persistence.enabled }}
-            - --wal-path=/data/telemetry.wal
-            {{- if .Values.api.persistence.compactInterval }}
-            - --wal-compact-interval={{ .Values.api.persistence.compactInterval }}
-            {{- end }}
-            {{- end }}
-            {{- if .Values.api.auth.enabled }}
-            - --api-key=$(API_KEY)
-            {{- end }}
-            {{- if .Values.api.oidc.enabled }}
-            - --oidc-issuer={{ .Values.api.oidc.issuer }}
-            - --oidc-audience={{ .Values.api.oidc.audience }}
-            {{- if .Values.api.oidc.jwksURL }}
-            - --oidc-jwks-url={{ .Values.api.oidc.jwksURL }}
-            {{- end }}
-            {{- if .Values.api.oidc.requiredScopes }}
-            - --oidc-required-scopes={{ .Values.api.oidc.requiredScopes }}
-            {{- end }}
-            {{- end }}
-          securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-          ports:
-            - name: http
-              containerPort: {{ .Values.api.port }}
-          {{- if .Values.api.persistence.enabled }}
-          volumeMounts:
-            - name: data
-              mountPath: /data
-          {{- end }}
-          # readinessProbe (/healthz, a cheap "is the listener up and not
-          # draining" check) and livenessProbe (/livez, which actually calls
-          # into the store) are deliberately different endpoints: /healthz
-          # flips to 503 during a graceful shutdown by design, and would
-          # still report "ok" even if the store's internal lock were wedged,
-          # since it never touches the store at all.
-          startupProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            periodSeconds: {{ .Values.api.startupProbe.periodSeconds }}
-            failureThreshold: {{ .Values.api.startupProbe.failureThreshold }}
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            periodSeconds: 2
-          # /livez takes the store's read lock (unlike /healthz), so give it
-          # room: the 1s default timed out on a CPU-throttled pod busy
-          # ingesting a backlog, and liveness killed a healthy process
-          # (observed on minikube). 5s x 3 still catches a real deadlock
-          # within ~45s.
-          livenessProbe:
-            httpGet:
-              path: /livez
-              port: http
-            timeoutSeconds: 5
-            periodSeconds: 15
-            failureThreshold: 3
-          resources:
-            {{- toYaml .Values.api.resources | nindent 12 }}
-        {{- if .Values.api.envoy.enabled }}
-        - name: envoy
-          image: "{{ .Values.api.envoy.image.repository }}:{{ .Values.api.envoy.image.tag }}"
-          imagePullPolicy: {{ .Values.api.envoy.image.pullPolicy }}
-          args:
-            - --config-path
-            - /etc/envoy/envoy.yaml
-            - --log-level
-            - {{ if eq .Values.pipeline.logLevel "debug" }}debug{{ else }}warn{{ end }}
-          securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-          ports:
-            - name: edge
-              containerPort: {{ .Values.api.envoy.port }}
-          {{- if gt (int .Values.api.envoy.preStopSleepSeconds) 0 }}
-          lifecycle:
-            # Both containers get SIGTERM at the same moment by default, and
-            # Envoy exits immediately on it - cutting off requests that the
-            # api itself is still draining. Sleeping first keeps the proxy
-            # up through the api's drain window.
-            preStop:
-              sleep:
-                seconds: {{ .Values.api.envoy.preStopSleepSeconds }}
-          {{- end }}
-          # TCP rather than HTTP: with mTLS the kubelet has no client
-          # certificate to present. App readiness is already covered by the
-          # api container's own probe.
-          readinessProbe:
-            tcpSocket:
-              port: edge
-          volumeMounts:
-            - name: envoy-config
-              mountPath: /etc/envoy
-              readOnly: true
-            {{- if .Values.api.envoy.tls.enabled }}
-            - name: envoy-tls
-              mountPath: /etc/envoy-tls
-              readOnly: true
-            {{- end }}
-          resources:
-            {{- toYaml .Values.api.envoy.resources | nindent 12 }}
-        {{- end }}
-      {{- if or .Values.api.persistence.enabled .Values.api.envoy.enabled }}
-      volumes:
-        {{- if .Values.api.persistence.enabled }}
-        - name: data
-          persistentVolumeClaim:
-            claimName: {{ include "gpu-telemetry.fullname" . }}-api-data
-        {{- end }}
-        {{- if .Values.api.envoy.enabled }}
-        - name: envoy-config
-          configMap:
-            name: {{ include "gpu-telemetry.fullname" . }}-envoy
-        {{- if .Values.api.envoy.tls.enabled }}
-        - name: envoy-tls
-          secret:
-            secretName: {{ .Values.api.envoy.tls.secretName }}
-        {{- end }}
-        {{- end }}
-      {{- end }}
+    {{- include "gpu-telemetry.apiPod" . | nindent 4 }}
 {{- end }}

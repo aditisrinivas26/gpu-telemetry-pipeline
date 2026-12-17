@@ -23,7 +23,11 @@ metadata:
     {{- include "gpu-telemetry.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
 spec:
+  {{- if .Values.broker.ha.enabled }}
+  minAvailable: 1 # HA: never voluntarily evict both leader and standby
+  {{- else }}
   maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}
@@ -37,7 +41,11 @@ metadata:
     {{- include "gpu-telemetry.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
 spec:
+  {{- if .Values.api.ha.enabled }}
+  minAvailable: 1
+  {{- else }}
   maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gpu-telemetry.selectorLabels" . | nindent 6 }}

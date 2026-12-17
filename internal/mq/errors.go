@@ -34,4 +34,9 @@ var (
 	// buffers before the process exits. Over net/rpc it arrives as an
 	// rpc.ServerError carrying this text; use IsDraining to detect it.
 	ErrDraining = errors.New("mq: broker is draining for shutdown")
+	// ErrNotLeader is returned by a broker that is a standby (or has just
+	// lost its leader lease) for every client RPC. Clients treat it like a
+	// lost connection - close and redial - which, through the broker
+	// Service (whose readiness only the leader passes), reaches the leader.
+	ErrNotLeader = errors.New("mq: broker is not the leader")
 )

@@ -1,9 +1,14 @@
 package apiserver
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
+
+	"gputelemetry/internal/metrics"
 )
 
 // statusRecorder captures the status code a handler wrote so middleware can
@@ -35,11 +40,43 @@ func (r *statusRecorder) WriteHeader(status int) {
 //     and stay at INFO; 2xx/3xx on the public API INFO.
 func withRequestLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Correlate a request across Envoy's access log and this one:
+		// reuse an incoming X-Request-ID (Envoy sets one) or mint one, and
+		// echo it back.
+		id := r.Header.Get("X-Request-ID")
+		if id == "" || len(id) > 128 {
+			id = newRequestID()
+		}
+		w.Header().Set("X-Request-ID", id)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 		slog.Log(r.Context(), requestLogLevel(r.URL.Path, rec.status), "request",
-			"method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(start))
+			"method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(start), "request_id", id)
+	})
+}
+
+func newRequestID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// withMetrics records http_requests_total and request latency by route
+// pattern (not raw path, so GPU ids don't explode cardinality).
+func withMetrics(reg *metrics.Registry, next http.Handler) http.Handler {
+	requests := reg.NewCounter("gpu_telemetry_api_http_requests_total", "HTTP requests by route and status code.", "route", "code")
+	latency := reg.NewHistogram("gpu_telemetry_api_http_request_duration_seconds", "HTTP request latency by route.", metrics.DefaultLatencyBuckets, "route")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(rec, r)
+		route := r.Pattern // set by ServeMux on this same request
+		if route == "" {
+			route = "unmatched"
+		}
+		requests.Inc(route, strconv.Itoa(rec.status))
+		latency.Observe(time.Since(start).Seconds(), route)
 	})
 }
 

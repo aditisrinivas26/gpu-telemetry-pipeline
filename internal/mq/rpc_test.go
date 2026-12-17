@@ -167,6 +167,9 @@ func TestServerCloseLeavesNoGoroutines(t *testing.T) {
 	for range clients {
 		<-done
 	}
+	// The broker owns background goroutines (one visibility-timeout reaper
+	// per topic, one group coordinator); closing it must join them too.
+	_ = broker.Close()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
