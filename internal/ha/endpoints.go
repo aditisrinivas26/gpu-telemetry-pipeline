@@ -7,8 +7,11 @@ import (
 	"strings"
 )
 
-// LeaderEndpointManagedBy labels EndpointSlices this package writes.
-const LeaderEndpointManagedBy = "gpu-telemetry.io/leader-election"
+// LeaderEndpointManagedBy labels EndpointSlices this package writes. It is
+// a label *value*, so it may not contain '/' (the API server rejects the
+// object with 422 - caught on a real cluster, not by the fake API server,
+// which now validates label values too).
+const LeaderEndpointManagedBy = "leader-election.gpu-telemetry.io"
 
 // endpointSlice is the subset of discovery.k8s.io/v1 EndpointSlice used to
 // route a selector-less Service to the current leader.

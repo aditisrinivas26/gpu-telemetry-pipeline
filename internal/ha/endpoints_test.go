@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+// labelValueRE is the API server's label-value validation.
+var labelValueRE = regexp.MustCompile(`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`)
 
 // fakeSlices implements GET/POST/PUT for discovery.k8s.io/v1 EndpointSlices.
 type fakeSlices struct {
@@ -39,6 +43,12 @@ func (f *fakeSlices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost, http.MethodPut:
 		var s endpointSlice
 		_ = json.NewDecoder(r.Body).Decode(&s)
+		for k, v := range s.Metadata.Labels {
+			if !labelValueRE.MatchString(v) || len(v) > 63 {
+				http.Error(w, "invalid label value for "+k+": "+v, http.StatusUnprocessableEntity)
+				return
+			}
+		}
 		if r.Method == http.MethodPut && (f.slices[name] == nil || f.slices[name].Metadata.ResourceVersion != s.Metadata.ResourceVersion) {
 			http.Error(w, "conflict", 409)
 			return

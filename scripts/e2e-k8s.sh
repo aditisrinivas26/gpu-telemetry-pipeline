@@ -20,7 +20,18 @@ REL=gpu-telemetry
 FULL="${REL}-gpu-telemetry"
 
 log() { printf '\n=== %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*" >&2; kubectl -n "$NS" get pods -o wide >&2 || true; exit 1; }
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  # Dump state here: the EXIT trap deletes the namespace right after.
+  {
+    kubectl -n "$NS" get pods,svc,endpointslices,leases -o wide
+    kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -30
+    for p in $(kubectl -n "$NS" get pods -o name); do
+      echo "--- logs $p"; kubectl -n "$NS" logs "$p" --all-containers --tail=25 2>&1 | grep -v '"msg":"request"' | cut -c1-400
+    done
+  } >&2 || true
+  exit 1
+}
 
 cleanup() {
   helm -n "$NS" uninstall "$REL" >/dev/null 2>&1 || true
