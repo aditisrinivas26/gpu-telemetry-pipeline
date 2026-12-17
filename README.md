@@ -1,750 +1,476 @@
 # Elastic GPU Telemetry Pipeline
 
-A telemetry pipeline for an AI cluster: one or more **Streamers** replay DCGM
-GPU metrics from CSV, a **custom message queue** (no Kafka/RabbitMQ/ZeroMQ)
-connects them to one or more **Collectors**, which parse and persist the
-data, and an **API Gateway** exposes it over REST with an auto-generated
-OpenAPI spec.
+A telemetry pipeline for an AI cluster: **Streamers** replay DCGM GPU
+metrics from CSV (or scrape NVIDIA dcgm-exporter), a **custom message
+queue** (no Kafka/RabbitMQ/ZeroMQ) carries them to **Collectors**, which
+validate them and write them to the **API Gateway**'s store, which serves
+them over REST with an auto-generated OpenAPI spec. Go standard library
+only: `go.mod` has no dependencies.
 
 ```
-┌───────────┐      ┌───────────┐      ┌─────────────┐      ┌───────────┐      ┌─────────┐
-│ Streamer  │ ───▶ │           │ ───▶ │  Collector  │ ───▶ │    API    │ ◀─── │  client │
-│ (1..10)   │      │   Broker  │      │  (1..10)    │ HTTP │  Gateway  │ REST │         │
-│ Streamer  │ ───▶ │ (internal/│ ───▶ │  Collector  │ POST │ (in-mem   │ ───▶ │         │
-│   ...     │      │     mq)   │      │     ...     │      │  store)   │      │         │
-└───────────┘      └───────────┘      └─────────────┘      └───────────┘      └─────────┘
-  cmd/streamer     cmd/collector        cmd/collector         cmd/api
-                    --role=broker        --role=collector
+┌───────────┐ publish ┌─────────────────┐  fetch  ┌───────────┐  POST  ┌──────────────┐  REST  ┌────────┐
+│ Streamer  │ ──────▶ │     Broker      │ ──────▶ │ Collector │ ─────▶ │ API gateway  │ ◀───── │ client │
+│  (1..10)  │ net/rpc │  (internal/mq)  │   ack   │  (1..10)  │  HTTP  │ store + WAL  │        └────────┘
+└───────────┘         │  N partitions   │ net/rpc └───────────┘        │              │
+                      │ [+ standby]     │                              │ [+ replicas] │
+                      └─────────────────┘                              └──────────────┘
+ cmd/streamer          cmd/collector              cmd/collector          cmd/api
+                       --role=broker              --role=collector
 ```
 
-## Architecture & design considerations
+The default install is the simple single-node shape above. Brackets mark
+what the production overlay adds: a standby broker, and api replicas with
+synchronous replication. Both are opt-in; see
+[Production deployment](#production-deployment).
+
+**Contents**
+1. [Architecture & design trade-offs](#architecture--design-trade-offs)
+2. [Build & run](#build--run)
+3. [User workflow & API examples](#user-workflow--api-examples)
+4. [Repository layout](#repository-layout)
+5. [AI-assisted development workflow](#ai-assisted-development-workflow)
+
+Deeper documents:
+- [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md): logging, graceful
+  shutdown, blue/green and Envoy, security and OIDC, gRPC vs `net/rpc`,
+  scale and load tests, dynamic scaling and FIFO ordering, with every
+  measured number.
+- [docs/PRODUCTION.md](docs/PRODUCTION.md): the production shape, HA limits,
+  security, scaling, metrics, upgrades, backup and a runbook.
+- [PROMPTS_LOG.md](PROMPTS_LOG.md): every prompt used to build this,
+  verbatim.
+
+## Architecture & design trade-offs
+
+### Components
+
+| Component | Binary | What it does | State |
+|---|---|---|---|
+| Streamer | `cmd/streamer` | Replays its shard of the CSV (or scrapes dcgm-exporter) and publishes each row, keyed `hostname/gpu_id` | Stateless |
+| Broker | `cmd/collector --role=broker` | Hosts the custom queue: topic `telemetry`, N partitions, at-least-once delivery | In memory (replicated to a standby in HA mode) |
+| Collector | `cmd/collector --role=collector` | Fetches batches, validates rows, writes them to the API, then acks | Stateless |
+| API gateway | `cmd/api` | Owns the store (in memory, optional fsync'd WAL); serves REST queries and the internal ingest endpoint | WAL on a PVC (one per replica in HA mode) |
+
+There is no separate `cmd/broker`: the project layout calls for three
+commands, and the broker is conceptually "where collectors consume from",
+so it is a role of the collector binary.
 
 ### Custom message queue (`internal/mq`)
 
-The queue is a small, from-scratch library (no external MQ) with a
-Kafka-flavored mental model, kept deliberately minimal:
+A from-scratch library with a Kafka-like model, plus a thin network layer
+on the standard library's `net/rpc` (gob over TCP).
 
-- **Topics & partitions.** A `Topic` is split into a fixed number of
-  `partition`s, each a single bounded Go channel. Messages are routed to a
-  partition by hashing a caller-supplied key (FNV-1a), so all telemetry for
-  one GPU (keyed `hostname/gpu_id`) lands on the same partition and is
-  therefore delivered in order to whichever collector owns that partition.
-- **Bounded buffers & backpressure.** Each partition's channel has a fixed
-  capacity. `Publish` blocks once it's full - there is no unbounded
-  queueing anywhere, so a slow consumer applies real backpressure to
-  producers instead of the process's memory growing without limit.
-- **Context cancellation & timeouts.** Every blocking call
-  (`Publish`/`Next`) takes a `context.Context` and honors cancellation and
-  deadlines via `select`.
-- **Ack / error handling, at-least-once.** Delivered messages are tracked
-  as in flight until the consumer calls `Ack` (done) or `Nack`
-  (redeliver now, ahead of newer messages, in offset order). If neither
-  arrives within the **visibility timeout** (`--visibility-timeout`,
-  default 30 s), say because the consumer crashed, the broker redelivers
-  the message itself. `TestCrashedConsumerBatchIsRedelivered` proves a
-  crashed consumer's batch is no longer lost.
-- **Clean `Close()`, zero goroutine leaks.** `Broker.Close()` only closes a
-  shared signal channel; the library itself spawns no background
-  goroutines; every blocked `Publish`/`Next` unblocks immediately. The
-  network server (`Server`, below) tracks every accepted connection and
-  closes them on `Close()`, and `Close()` waits (`sync.WaitGroup`) for the
-  accept loop and all per-connection handlers to actually return before
-  returning itself. `internal/mq/rpc_test.go` has a test
-  (`TestServerCloseLeavesNoGoroutines`) that asserts `runtime.NumGoroutine()`
-  returns to baseline after `Close()`, including with long-poll fetches
-  in flight.
-- **Ordered, gapless offsets.** A per-partition 1-slot semaphore
-  serializes "assign offset, then enqueue", so offsets always match
-  delivery order even with many concurrent publishers, and an abandoned
-  publish never burns an offset
-  (`TestOffsetsMatchDeliveryOrderUnderConcurrentPublishers`). Ordering guarantees, and why strict FIFO isn't
-  needed, are covered in [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md)
-  section 7.
-- **Batch RPCs.** `PublishBatch`, `FetchBatch` (long-poll for the first
-  message, then drain what's already buffered, never waiting for a batch to
-  fill), `AckBatch` and `NackBatch` amortize the ~100 µs `net/rpc` round
-  trip over up to 4,096 messages. That took a partition consumer from ~5k
-  to ~385k msgs/s.
-- **Graceful drain.** `Broker.StartDraining` makes the RPC
-  `Publish`/`PublishBatch` return `ErrDraining`, while fetches and acks keep
-  working. The broker's SIGTERM path waits (`--drain-timeout`) for
-  collectors to empty the buffers instead of dropping them.
-- **Up to 10 streamers / 10 collectors.** Partition *assignment* is static
-  and computed by `mq.AssignPartitions(numPartitions, shardIndex,
-  shardCount)`: with N partitions and K collector replicas, replica `i`
-  owns every partition `p` where `p % K == i`. Streamers shard the CSV's
-  *rows* the same way (`telemetry.Shard`), so K streamer replicas publish a
-  disjoint K-way split of the file with no double-publishing. Both scale
-  independently from 1 to 10 by changing one Helm value.
-
-**Library or service?** The project brief allows either. `internal/mq`'s
-core (`Broker`/`Topic`/`partition`) is a pure in-memory library with no
-networking. Because `cmd/streamer`, `cmd/collector` and `cmd/api` are
-separate OS processes (and separate Kubernetes Deployments), something has
-to carry messages between them, so `internal/mq` also
-includes a thin network layer (`server.go`/`client.go`) built on the
-standard library's `net/rpc` (gob-encoded TCP, no third-party dependency):
-`Server` exposes a `Broker`, `Client` is the producer/consumer handle.
-There is **no separate `cmd/broker` binary** - the broker role is just
-another mode of the collector binary (`cmd/collector --role=broker`),
-since the project layout didn't call for a fourth command and the broker
-is, conceptually, "where collectors consume from." In Kubernetes this runs
-as its own single-replica Deployment (see `deployments/helm`).
+- **Topics and partitions.** A topic is split into a fixed number of
+  partitions. Messages go to a partition by an FNV-1a hash of their key
+  (`hostname/gpu_id`), so all telemetry for one GPU lands on one partition
+  and is delivered in order.
+- **A bounded queue per partition.** Each partition is a mutex-guarded
+  *ready* queue, capped at `pipeline.bufferSize`, plus an *in-flight* map of
+  delivered but unacknowledged messages. `Publish` blocks while the ready
+  queue is full, so a slow consumer pushes back on producers instead of
+  growing memory. It isn't a Go channel because replication snapshots and
+  failover need to read pending messages without consuming them.
+- **At-least-once delivery.** A delivered message stays in flight until the
+  consumer `Ack`s it, or `Nack`s it to have it redelivered immediately.
+  If neither arrives within the **visibility timeout**
+  (`--visibility-timeout`, default 30 s), for example because the consumer
+  crashed, the broker redelivers the message itself. Redeliveries go to the
+  front of the queue in offset order, so a retried message isn't overtaken
+  by newer ones (`TestCrashedConsumerBatchIsRedelivered`).
+- **Ordered, gapless offsets.** Offsets are assigned under the partition
+  lock in delivery order, even with many concurrent publishers, and an
+  abandoned publish never burns one
+  (`TestOffsetsMatchDeliveryOrderUnderConcurrentPublishers`). Why per-GPU
+  ordering rather than strict FIFO is the right guarantee is covered in
+  [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) section 7.
+- **Consumer groups.** Collectors can `JoinGroup`, `Heartbeat` and
+  `LeaveGroup`. The broker assigns partitions round-robin and rebalances
+  whenever membership changes. Fetches carry the group generation, so a
+  member that was replaced can't keep consuming (`ErrNotAssigned`,
+  `ErrUnknownMember`). A member that misses heartbeats for the session
+  timeout (default 15 s) is removed, and its in-flight messages are released
+  for redelivery at once
+  (`TestExpiredMemberIsReassignedAndItsBatchRedelivered`).
+- **Batch RPCs.** `PublishBatch`, `FetchBatch`, `AckBatch` and `NackBatch`
+  spread the ~100 µs `net/rpc` round trip over up to 4,096 messages.
+  `FetchBatch` long-polls for the first message, then takes what is already
+  queued without waiting for the batch to fill. This took a partition
+  consumer from ~5k to ~385k msgs/s.
+- **Context cancellation.** Every blocking call takes a `context.Context`
+  and honours cancellation and deadlines.
+- **Graceful drain and clean close.** On SIGTERM the broker refuses new
+  publishes (`ErrDraining`) but keeps serving fetches and acks, and waits up
+  to `--drain-timeout` for collectors to empty both the ready and in-flight
+  messages. `Broker.Close()` unblocks every waiting call and stops the
+  visibility reapers and the group coordinator. `Server.Close()` closes every
+  connection and waits for its handlers to return
+  (`TestServerCloseLeavesNoGoroutines`).
+- **Optional HA** (`broker.ha.enabled`). A leader and a standby elected
+  through a Kubernetes Lease. The leader replicates every publish and ack to
+  the standby before answering; see
+  [Availability & consistency](#availability--consistency).
 
 ### Telemetry Streamer (`internal/telemetry`, `cmd/streamer`)
 
-`telemetry.LoadCSV` reads the whole CSV into memory once (a few thousand
-rows - cheap), skipping and counting any malformed lines rather than
-aborting. `telemetry.Loop` then streams forever: it replays rows in order,
-wrapping back to the start once it reaches the end (simulating a
-continuous feed from a finite sample file), replacing only `timestamp`
-with `time.Now().UTC().Format(time.RFC3339Nano)` before handing the row to
-a publish callback, then waiting `--interval` before the next row.
-RFC3339Nano, not plain RFC3339 (1-second resolution), specifically because
-`store.MemoryStore.Put` dedupes retries by an exact `(uuid, metric_name,
-timestamp)` match (see "Bounded retention"/"Idempotent writes" below): at
-any sub-second `--interval` - routine in this project's own testing,
-20-50ms - a second-resolution timestamp would make two genuinely distinct
-samples of the same metric landing in the same wall-clock second collide
-onto an identical stored string, which `Put` would then silently collapse
-as a duplicate retry instead of a new time-series point. `time.Parse(time
-.RFC3339, ...)` - used by `store.ParseEntry` and the API's `start_time`/
-`end_time` query parsing - already parses an RFC3339Nano string correctly,
-so nothing downstream needed to change to stay compatible. The
-on-the-wire message is the row re-encoded as a single CSV record (same
-quoting rules as the source file), so the collector can decode it with the
-same `encoding/csv` machinery. Graceful shutdown is
-`signal.NotifyContext(SIGINT, SIGTERM)`: the loop's `publish` callback
-returns `ctx.Err()` once the context is cancelled, `Loop` returns, and
-`main` exits after logging how many messages it sent.
+With `--source=csv` (the default), `telemetry.LoadCSV` reads the file once,
+skipping and counting malformed lines. `telemetry.Loop` then replays the
+rows forever, wrapping at the end to simulate a continuous feed, and waits
+`--interval` between rows. Each row's timestamp is replaced with the current
+time in RFC3339Nano. Nanosecond resolution matters: the store dedupes
+retries on an exact `(uuid, metric_name, timestamp)` match, so two genuinely
+different samples in the same second would otherwise collapse into one. A
+row travels as one re-encoded CSV record, so the collector decodes it with
+the same `encoding/csv` code.
 
-### Collector & Store (`internal/store`, `cmd/collector`)
+With `--source=dcgm`, the streamer instead scrapes an NVIDIA dcgm-exporter
+(`--dcgm-url`, every `--scrape-interval`). The chart runs it as a DaemonSet
+on GPU nodes (`streamer.source: dcgm`).
 
-A collector instance subscribes to the partitions `mq.AssignPartitions`
-gives it and, per message: decodes the CSV row, calls `store.ParseEntry`
-to validate and type-convert it (bad UUID, unparseable timestamp, or
-non-numeric value => a descriptive error), and on success forwards the
-typed `Entry` to the store. Malformed rows are logged and **`Ack`ed**
-(permanently dropped, counted) rather than `Nack`ed: a row that fails to
-decode or validate will fail exactly the same way every time it's
-redelivered, so `Nack`-ing it would requeue it straight back onto the
-(now-empty) buffer and the same consumer would refetch and re-fail it
-immediately - a livelock, not a retry. `Nack` is reserved for genuinely
-transient failures (a store write that might succeed if retried), where
-the broker's best-effort redelivery gives it another chance. This
-distinction is covered by a regression test
-(`internal/collector`'s `TestConsumePartitionDropsMalformedWithoutRedelivery`).
+A lost broker connection is detected (`mq.IsConnectionLost`) and redialed
+with backoff; `/healthz` reports not-ready until it reconnects.
 
-The consume loop lives in `internal/collector` (`PartitionConsumer`), so
-`cmd/loadgen` benchmarks exactly the code production runs. It works in
-**batches** (`--batch-size`, default 100, chart `collector.batchSize`):
-fetch up to N messages, write all valid ones with one `POST` of a JSON
-array (one HTTP request, and one fsync when the store is WAL-backed), then
-Ack the batch. If the store write fails, the batch is Nacked and the
-consumer **backs off** exponentially (100 ms → 5 s) before fetching again;
-it used to hot-loop. On SIGTERM, the batch in flight is always finished:
-fetches run under a deadline, never a cancelled context, so the broker
-can't dequeue a message into a reply nobody reads. See
-docs/DESIGN_ANALYSIS.md section 2.
+### Collector (`internal/collector`, `cmd/collector`)
 
-`store.MemoryStore` is a mutex-guarded map of per-GPU, time-sorted slices
-(binary-search insertion on write, binary-search range queries on read),
-satisfying "list all GPUs" and "query one GPU's telemetry ordered by time
-with inclusive start/end filters" directly.
+The consume loop lives in `internal/collector`, so `cmd/loadgen` benchmarks
+exactly the code production runs. It works in batches (`--batch-size`,
+default 100):
+1. Fetch up to N messages.
+2. Decode each CSV row and validate it with `store.ParseEntry` (UUID,
+   timestamp, numeric value).
+3. Write every valid entry with one `POST` of a JSON array: one HTTP
+   request, and one fsync when the store has a WAL.
+4. Ack the batch.
 
-**Bounded retention.** Each GPU's slice is capped at `--max-samples-per-gpu`
-(`cmd/api`, default `store.DefaultMaxSamplesPerGPU` = 10000): once a GPU's
-retained entry count would exceed the cap, `Put` evicts the oldest entries
-to make room, so a collector streaming forever cannot grow one GPU's
-history - and therefore the process's memory - without bound.
-`GPU.SampleCount` is deliberately *not* decremented by eviction, so within
-one process it answers "how many samples has this GPU reported" even once
-old ones have rolled off. It is per process, not durable: after a restart
-it is rebuilt from the replayed WAL, which compaction has already reduced
-to the retained window. So after a restart it equals the retained count,
-not the all-time count.
+Two error cases are handled differently on purpose:
+- **Malformed rows are acked and counted, not nacked.** A row that fails to
+  parse fails the same way every time; nacking it would requeue it straight
+  back and livelock the consumer
+  (`TestConsumePartitionDropsMalformedWithoutRedelivery`).
+- **A failed store write is retried.** The batch is nacked and the consumer
+  backs off exponentially (100 ms → 5 s) before fetching again
+  (`TestPartitionConsumerBacksOffAndRedeliversOnWriteFailure`).
 
-**Idempotent writes.** A collector can retry the same message (e.g. an ack
-that got lost in flight) and would otherwise double-count it. `Put`
-treats an incoming entry as a duplicate retry - and overwrites the
-existing one in place rather than appending a second copy - exactly when
-its `(uuid, metric_name, timestamp)` triple matches an already-stored
-entry; genuinely distinct metrics sampled at the same instant (e.g.
-`DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_GPU_TEMP` both timestamped the
-same second) are unaffected, since they differ by `metric_name`. This
-keeps `SampleCount` and chronological ordering accurate regardless of how
-many times a message is redelivered.
+On SIGTERM the batch in flight is always finished. Fetches run under a
+deadline, never a cancelled context, so the broker can't hand a message to
+a reply nobody reads.
 
-**Design choice:** because
-collector replicas are separate processes/pods, and the exercise doesn't
-call for a shared database, the collector doesn't hold the canonical store
-itself - it forwards validated entries over HTTP to the API gateway
-(`store.HTTPWriter` → `POST /internal/v1/telemetry`), which owns the one
-`MemoryStore` instance that answers reads. This keeps `internal/store`'s
-core logic (parsing, the sorted-slice store, the inclusive-range query)
-fully unit-testable with no network involved, while still letting up to 10
-independently-scaled collector pods feed one consistent view.
+**Why collectors forward to the API instead of owning the store.**
+Collectors are separate pods and the exercise calls for no shared database,
+so the API gateway owns the one store that answers reads, and collectors
+write to it over HTTP (`store.HTTPWriter` → `POST /internal/v1/telemetry`).
+Up to 10 independently scaled collectors therefore feed one consistent
+view, and the store logic stays unit-testable without a network.
 
-**Durable writes (`internal/store/wal.go`), opt-in via `--wal-path`.**
-`MemoryStore` being a single in-process instance was a documented known
-limitation: restart `cmd/api` and every sample it held was gone.
-`store.PersistentStore` wraps `MemoryStore` with a small, stdlib-only
-write-ahead log - no embedded database, no new dependency, since
-`go.mod` has stayed dependency-free since this project's first pass, and
-"survive an ordinary restart" doesn't need a full persistent query
-engine, just a durable record `MemoryStore`'s own (already correct,
-already tested) logic can replay on startup. `Put` appends the entry to
-the WAL file (fsync'd before returning) *before* applying it to the
-in-memory index - write-ahead, not write-behind - so a crash between the
-two can only ever lose the in-memory update, which the next start's
-replay re-derives from the WAL anyway; `ReplayWAL` re-runs every entry
-through the exact same `MemoryStore.Put` a live write would, so dedup/
-retention/eviction behave identically whether an entry arrived live or
-via replay. `--wal-path` is empty by default (in-memory only, exactly
-the original behavior); the Helm chart turns it on by default via a
-mounted PVC (`api.persistence.enabled`, default `true`) - see
-"Known limitations" for what this does *not* solve (no multi-replica
-write path).
+### Store (`internal/store`)
 
-**Compaction, so the WAL doesn't just grow forever.** Without it, the
-file would accumulate one line per `Put` - including retried/duplicate
-writes `MemoryStore` dedupes in memory, and samples it's since evicted
-via `--max-samples-per-gpu` - indefinitely. `WAL.Compact(entries)`
-rewrites the file down to exactly what's currently retained
-(`MemoryStore.AllEntries()`), crash-safely: the new contents are written
-and `fsync`'d to a temp file first, and only then atomically
-`os.Rename`'d into place, so a crash at any point either leaves the
-original file exactly as it was (temp file abandoned, harmless) or the
-fully-compacted one (nothing in between is ever observable).
-`NewPersistentStore` calls this once automatically right after every
-replay - free, since replay already read the whole file into memory -
-bounding growth across restarts with no configuration; `--wal-compact-interval`
-(off by default; the Helm chart sets it to `1h`) additionally
-compacts on a running interval, for a process that doesn't restart often
-enough for that alone to be enough. `PersistentStore` serializes `Put`
-against `Compact` with its own lock (spanning both of `Put`'s two steps -
-the WAL append and the in-memory apply), closing the one race a naive
-implementation would have: a `Compact` running in the gap between those
-two steps could otherwise snapshot memory before an already-durably-
-appended write was applied to it, then discard the file that write was
-in - the one case this lock exists specifically to make impossible.
+`store.MemoryStore` is a mutex-guarded map of per-GPU, time-sorted slices.
+Writes use binary-search insertion, and range queries use binary search on
+both bounds.
+
+- **Bounded retention.** Each GPU keeps at most `--max-samples-per-gpu`
+  entries (default 10,000); older entries are evicted first, so a feed that
+  runs forever can't grow memory without bound. `SampleCount` isn't reduced
+  by eviction, so within one process it counts every sample a GPU reported.
+  After a restart it is rebuilt from the compacted WAL and so equals the
+  retained count.
+- **Idempotent writes.** An entry with the same `(uuid, metric_name,
+  timestamp)` as a stored one overwrites it instead of adding a copy, so
+  redeliveries and retries don't double-count. Different metrics sampled at
+  the same instant are unaffected.
+- **Durability** (`--wal-path`, on in the chart via a PVC). `PersistentStore`
+  appends each write to a write-ahead log and fsyncs it *before* applying it
+  in memory. On startup the WAL is replayed through the same `Put` a live
+  write uses, so dedup and retention behave identically. A `flock` makes
+  sure only one process writes a WAL. That matters when a replacement pod
+  starts before the old one has exited.
+- **Corruption-tolerant replay.** Torn, garbage or over-long lines are
+  skipped, counted and logged instead of failing startup. A failed append
+  truncates the file back to its last good length.
+- **Compaction.** `WAL.Compact` rewrites the file down to the retained
+  entries: write and fsync a temp file, then atomically rename it into
+  place, so a crash leaves either the old file or the new one. It runs after
+  every replay and on `--wal-compact-interval` (the chart sets `1h`).
+  `PersistentStore` holds one lock across a write's WAL append and its
+  in-memory apply, so a compaction can never discard a write that was
+  durably appended but not yet applied.
 
 ### API Gateway (`internal/apiserver`, `cmd/api`)
 
-Plain `net/http` with Go 1.22+'s pattern-based `ServeMux`:
+Plain `net/http` with Go 1.22+ pattern routing. The endpoints are listed in
+[User workflow & API examples](#user-workflow--api-examples).
 
-- `GET /api/v1/gpus` - list known GPUs, optionally filtered by exact
-  `?hostname=` and/or `?model_name=` (either, both, or neither; the
-  unfiltered response is unchanged from before this filter existed).
-- `GET /api/v1/gpus/{id}/telemetry` - a GPU's entries ordered by time,
-  optionally restricted to an inclusive `[start_time, end_time]` window, an
-  exact `?metric_name=` (e.g. `DCGM_FI_DEV_GPU_UTIL`), and/or a
-  `?limit=` (a positive integer; the oldest-first `limit` entries within
-  the rest of the filter). All four query parameters are independently
-  optional and combine with AND semantics.
-- `GET /api/v1/gpus/{id}/summary` - per-metric statistics (`count`, `min`,
-  `max`, `avg`, `latest_value`, `latest_timestamp`) for one GPU over the
-  same optional `[start_time, end_time]`/`metric_name` filters.
-- `GET /api/v1/fleet/summary` - a fleet-wide overview: total GPUs, total
-  hosts, total samples, breakdowns by hostname and model_name, and
-  "hotspots" (the GPU currently reporting the highest latest value) for
-  `DCGM_FI_DEV_GPU_TEMP`, `DCGM_FI_DEV_POWER_USAGE`, and
-  `DCGM_FI_DEV_GPU_UTIL`.
-- Plus the internal ingest endpoint and `/healthz`.
+- **Timeouts.** Read, write and idle timeouts are explicit, so a slow client
+  can't hold a connection open indefinitely.
+- **Validation.** Bad input returns `400` with `{"error": "..."}`, an unknown
+  GPU `404`, and an ambiguous `gpu_id` `409`. A valid window that matches
+  nothing returns `200` with `[]`.
+- **Ingest limits.** The internal ingest endpoint accepts one entry or an
+  array of up to 1,000. A batch is applied with one lock acquisition and,
+  with a WAL, one fsync (group commit). Bodies are capped at 4 MiB, with
+  `413` beyond that.
+- **Authentication.** Public endpoints can require an `X-API-Key`
+  (constant-time compared), an OAuth 2.0 / OIDC JWT bearer token validated
+  by the stdlib-only `internal/oidc`, or either. With internal TLS enabled,
+  ingest also requires a verified client certificate.
+- **Graceful shutdown.** `/healthz` fails first, so the pod leaves the
+  Service's endpoints. The server keeps serving for `--drain-delay`, drains
+  in-flight requests (`--shutdown-timeout`), and only then closes the WAL.
+- **Request IDs.** Every response carries an `X-Request-ID`.
 
-All of this is wrapped in a small request-logging middleware, behind an
-`http.Server` with explicit `ReadTimeout`/`WriteTimeout`/`IdleTimeout` (not
-just the header timeout) so a slow or hung client can't pin a connection's
-goroutine indefinitely. Inputs are validated explicitly: a missing/empty
-GPU id, an unparseable `start_time`/`end_time`, `start_time` after
-`end_time`, or a non-positive/non-integer `limit` all return `400` with a
-JSON `{"error": "..."}` body (`apiserver.ErrorResponse`); an unknown GPU
-returns `404` (on `/telemetry` and `/summary`); an ambiguous `gpu_id`
-(shared by more than one GPU across hosts) returns `409`; a window that's
-valid but matches nothing returns `200` with `[]`, not an error. An
-empty-or-whitespace-only query parameter (`?metric_name=%20`) is treated
-as absent, not as an error or a literal empty-string filter. The internal
-ingest endpoint accepts either one JSON entry or a JSON array of up to
-`store.MaxIngestBatch` (1000) entries. A batch is applied with one
-`store.PutAll`, which means a single lock acquisition and, with a WAL, a
-single fsync (group commit). The body is wrapped in `http.MaxBytesReader`
-(4 MiB), and the endpoint returns `413` for an oversized body or batch
-rather than reading an unbounded amount into memory.
-
-Public endpoints can require an `X-API-Key`, an **OAuth 2.0 / OIDC JWT
-bearer token** (`--oidc-issuer`/`--oidc-audience`, validated by the
-stdlib-only `internal/oidc`), or either one. Graceful shutdown fails
-`/healthz` first, keeps serving through `--drain-delay`, drains in-flight
-requests (`--shutdown-timeout`), and only then closes the WAL. All of this
-is covered in docs/DESIGN_ANALYSIS.md sections 2 and 4.
-
-The public endpoints are documented with
-[swaggo/swag](https://github.com/swaggo/swag) annotations written directly
-above their handler functions and above `cmd/api`'s `main()` (general API
-info) - see `internal/apiserver/handlers.go` and `cmd/api/main.go`.
-`make openapi` runs `swag init -g cmd/api/main.go --output api
---outputTypes json,yaml --parseInternal`, auto-installing a pinned `swag`
-version into `$GOPATH/bin` the first time it's needed, and writes
-`api/swagger.json` + `api/swagger.yaml`. Because annotations live on the
-handlers themselves, the spec can't describe anything the code doesn't
-actually do - there's no separate hand-maintained route table to drift out
-of sync. The internal ingest endpoint deliberately carries no swag
-annotations, so it's excluded from the generated spec. `swag` is used as a
-codegen tool only (`--outputTypes json,yaml` skips the generated-Go-file
-option), so it never becomes a runtime dependency of the built binaries -
-`go.mod` stays stdlib-only.
+**OpenAPI.** The public handlers carry
+[swaggo/swag](https://github.com/swaggo/swag) annotations, and `make
+openapi` generates `api/swagger.json` and `api/swagger.yaml` from them.
+Because the spec is generated from the handlers, it can't drift from the
+code. The internal ingest endpoint is deliberately left out of the spec.
+`swag` is a codegen tool only, never a runtime dependency.
 
 ### Health checks
 
-`cmd/api` already runs a full HTTP server, so its `/healthz` is just
-another route (see `internal/apiserver`). `cmd/streamer` and
-`cmd/collector` (in both its `broker` and `collector` roles) don't
-otherwise listen on any port, and the runtime image is distroless (no
-shell), so an exec-based probe isn't an option either. `internal/healthz`
-gives all three a tiny opt-in `/healthz` HTTP endpoint instead:
-`--health-addr` (empty/disabled by default, so local multi-process runs on
-one host - see "Sample user workflow" below - don't fight over a port) is
-set explicitly in the Helm chart for every component, reporting `503`
-until setup finishes (broker listener up / topic ensured / CSV loaded and
-broker dialed) and `200` afterwards. For `cmd/streamer`/`cmd/collector`
-specifically, it also flips back to `503` for as long as they're
-reconnecting after losing their connection to the broker (see "Trade-offs"
-below), and - for all three - the instant a shutdown signal is received -
-so Kubernetes stops considering a pod ready without waiting for it to
-fully exit or reconnect.
+Every component serves two endpoints. The chart points its readiness
+probes at the first and its liveness probes at the second.
+- **`/healthz`** answers "should this pod get traffic?". It returns `503`
+  until setup finishes, while a streamer or collector is reconnecting to
+  the broker, and from the moment a shutdown signal arrives.
+- **`/livez`** answers "is this process hung?". Streamers, collectors and
+  the broker record a heartbeat at every unit of forward progress (a
+  publish, a fetch attempt, a retry). A ticker keeps an idle broker beating.
+  `/livez` fails only after 30 s with no heartbeat at all. The api's
+  `/livez` calls into the store with a timeout, so it also catches a wedged
+  lock.
 
-`/healthz`'s ready/not-ready flag legitimately goes `503` during a
-normal, self-recovering broker reconnect - not just at startup or
-shutdown - so the Helm chart never points a `livenessProbe` at it: doing
-so would make Kubernetes kill a perfectly healthy, correctly-retrying pod
-the moment an outage outlasted the probe's failure threshold, undoing the
-whole point of reconnecting gracefully (this was Entry 8's fix - remove
-`livenessProbe` entirely, since no distinct-from-readiness signal existed
-yet). A later pass (Entry 10) added that signal properly instead of
-leaving liveness unmonitored: `internal/healthz.Server.Beat()` (called at
-every real unit of forward progress - a published row, a fetch attempt, a
-broker-dial retry attempt) and `StartSelfBeat` (a ticker floor under
-components like the broker whose own loop can go a long time with no
-return, e.g. a long-polling, genuinely-idle partition fetch) back a
-separate `/livez` endpoint, reporting unhealthy only once
-`DefaultLivenessWindow` (30s) passes with no beat at all - which only
-happens on an actual hang, not a graceful retry. `cmd/api` gets its own
-`/livez` (in `internal/apiserver`, not `internal/healthz`) that calls
-`ListGPUs` with a bounded timeout, specifically because its `/healthz`
-never touches the store and so can't observe a wedged lock. (Its
-`/healthz` is `200` except during a graceful shutdown's drain window,
-when it deliberately returns `503 draining` so the pod leaves the
-Service's endpoints before its listener closes.) Every component's `livenessProbe` points at `/livez`, its
-`readinessProbe` at `/healthz` - deliberately different endpoints
-everywhere, not the same one twice.
+They are kept separate because a normal broker reconnect legitimately makes
+`/healthz` fail. A liveness probe watching it would kill a healthy pod that
+is correctly retrying. Streamers and collectors serve health only when
+`--health-addr` is set, so several local processes don't fight over a port.
+The chart sets it for every component.
 
-### Trade-offs: scale, performance, backpressure & availability
+### Scaling to 10 streamers and 10 collectors
 
-- **Scale (1-10 streamers, 1-10 collectors).** Both tiers scale by changing
-  one Helm value (`streamer.replicaCount` / `collector.replicaCount`),
-  which renders one single-replica Deployment per shard with its
-  `--shard-index` baked into `args` at `helm template`/`helm install` time
-  (`templates/streamer-deployment.yaml` / `collector-deployment.yaml`,
-  both using `range ... until`) - `internal/mq.AssignPartitions` and
-  `internal/telemetry.Shard` then use that index to compute a disjoint
-  slice of partitions/rows. The trade-off is that this assignment is
-  **static**: scaling requires a `helm upgrade` (which adds/removes
-  per-shard Deployments and every surviving shard keeps its same index)
-  rather than a live rebalance - acceptable for the exercise's "up to 10,
-  not dynamically fluctuating under load" framing, but not a drop-in
-  replacement for a real consumer-group protocol. The `[1, 10]` bound
-  itself is enforced in three places that all agree: `cmd/streamer`'s/
-  `cmd/collector`'s own `validateShardCount` (crashes a misconfigured
-  pod loudly, with a clear log line, if violated); the Helm chart
-  (`templates/_helpers.tpl`'s `gpu-telemetry.validate`, which `fail`s the
-  *render itself* - `helm lint`/`helm template`/`helm install` all catch
-  it before any pod is even created) for `streamer.replicaCount`,
-  `collector.replicaCount`, **and** `api.replicaCount` (which must be
-  exactly `1` - unlike the shard counts, nothing in `cmd/api` itself
-  enforces this, since there's no equivalent "shard index" concept
-  there to validate; the Helm-level check is the only guard, closing
-  what would otherwise be a silent-wrong-data footgun - see "Known
-  limitations"); and this README.
-- **Zero-owned-shard edge case, handled the same way on both tiers.**
-  `internal/mq.AssignPartitions` can return zero partitions for a given
-  collector shard (if `collector.replicaCount` exceeds the topic's
-  partition count); `internal/telemetry.Shard` - which hashes rows by
-  `Hostname`, not position - can likewise leave a streamer shard with
-  zero rows if `streamer.replicaCount` exceeds the CSV's number of
-  distinct hosts. Both are reachable, valid configurations, not bugs,
-  and both are now handled identically: log it plainly, report `/healthz`
-  ready (there's nothing wrong, just nothing to do), and idle until a
-  shutdown signal - not exit. The collector side was always built this
-  way; the streamer side originally exited with an error instead, which
-  on an input exercising this case would have crash-looped that shard's
-  Deployment forever (Kubernetes restarting a pod whose outcome a
-  retry can never change) - confirmed by deliberately constructing a
-  2-host CSV and running all 10 shard indices against it: 8 correctly
-  logged `"owns zero rows; idling"` and stayed up, rather than exiting.
-- **Performance.** The CSV is loaded into memory once per streamer
-  (a few thousand rows - trivial), so steady-state streaming is just a
-  timer tick plus a channel send/RPC call, not repeated disk I/O. The
-  store's per-GPU slices use binary-search insertion and binary-search
-  range queries, so both ingestion and `start_time`/`end_time` queries are
-  `O(log n)` to locate a position (insertion is still `O(n)` to shift the
-  slice - fine at this project's data volumes; a production rewrite would
-  reach for a structure with `O(log n)` insertion too, e.g. a skip list or
-  a real time-series store, if profiling ever showed it mattered).
-- **Backpressure.** Every partition is a fixed-capacity queue (a ready
-  slice bounded by `pipeline.bufferSize`, plus the in-flight messages
-  awaiting ack); `Publish` blocks once it's full instead of growing memory
-  without bound.
-  This means a slow collector tier directly slows down streamers (by
-  design - better to have producers wait than for the broker process to
-  run out of memory), and it's why the broker's partition count and buffer
-  size (Helm `pipeline.partitions`, `pipeline.bufferSize`) are the two knobs that
-  matter most for sizing a real deployment: too few partitions and
-  collector replicas beyond that count sit idle (`mq.AssignPartitions`
-  gives them nothing); too small a buffer and a brief collector hiccup
-  stalls every streamer sharing that partition.
-- **Availability** (the default single-node install; for leader/standby
-  HA of the broker and the api see "Production deployment" below and
-  [docs/PRODUCTION.md](docs/PRODUCTION.md)). The broker is a single replica (an
-  at-least-once in-memory queue needs one place that owns "what hasn't
-  been acked yet") and the API gateway's store is intentionally a single
-  in-memory instance (there's no shared backend for multiple API replicas
-  to agree on). Both are therefore single points of failure in this
-  exercise's design - a restart loses in-flight (unacked) messages and any
-  telemetry not yet durably stored elsewhere. Streamers and collectors, by
-  contrast, are stateless and horizontally redundant: losing any one of up
-  to 10 replicas costs only its shard's throughput, not correctness, and
-  Kubernetes restarts that shard's single-replica Deployment with the same
-  `--shard-index` it always had (baked into the Deployment's spec, not
-  derived from anything at runtime). A streamer/collector doesn't even
-  need to be restarted when the *broker* is what comes back - both detect
-  a lost connection (`mq.IsConnectionLost`) and reconnect on their own via
-  the same retry-with-backoff dial used at startup, flipping `/healthz` to
-  not-ready for the duration rather than crashing or spinning; confirmed
-  live by killing and replacing a broker mid-stream (see PROMPTS_LOG.md
-  Entry 7 and docs/K8S_E2E_REPORT_2.md). See "Known limitations" below for
-  what a production hardening pass would change first.
+Both tiers scale independently, by Helm value:
 
-### Known limitations (explicitly out of scope for this exercise)
+- **Static shards** (the default, `collector.mode: static`).
+  `streamer.replicaCount` and `collector.replicaCount` each render one
+  single-replica Deployment per shard, with `--shard-index` baked into its
+  args.
+  - Collector `i` of `K` owns every partition `p` with `p % K == i`
+    (`mq.AssignPartitions`).
+  - Streamer `i` publishes the rows whose hostname hashes to `i`
+    (`telemetry.Shard`), so `K` streamers publish disjoint parts of the
+    file with no duplicates.
+  - Scaling is a `helm upgrade`; every surviving shard keeps its index.
+  - The 1–10 range is enforced by the binaries themselves (a misconfigured
+    pod fails loudly) and by the chart (the render fails).
+  - A shard that owns nothing, because there are more collectors than
+    partitions or more streamers than hosts, logs it, reports ready and
+    idles rather than crash-looping.
+- **Consumer group** (`collector.mode: group`). Collectors are one
+  Deployment, and the broker assigns partitions and rebalances live as
+  members join, leave or crash.
+  - Because it is a single Deployment, an HPA (CPU) or a KEDA
+    `ScaledObject` (queue depth) can drive it (`collector.autoscaling`).
+  - Here the cap is the partition count, since extra members would own
+    nothing; the chart refuses more.
+  - The production overlay allows up to 16 collectors on 32 partitions,
+    beyond the exercise's 1–10, because nothing in group mode depends on
+    that limit.
+- **Streamers in production** run as a DaemonSet, one per GPU node,
+  scraping that node's dcgm-exporter.
 
-> Several items below were closed by the production pass and are
-> available opt-in (see "Production deployment" and
-> [docs/PRODUCTION.md](docs/PRODUCTION.md)):
-> - api HA (a StatefulSet with synchronous replication);
-> - broker HA (leader/standby via a Lease);
-> - consumer groups instead of static partition assignment;
-> - redelivery of a crashed consumer's batch;
-> - internal mTLS, including an authenticated ingest endpoint.
->
-> The original text is kept where it still describes the *default*
-> single-node install.
+Partition count (`pipeline.partitions`, default 10) caps consumer
+parallelism. Changing it re-hashes keys, so choose it up front.
 
-- In the default install, `cmd/api` is not horizontally scaled (`api.replicaCount`
-  stays at 1) - durability across a *restart* is now solved by
-  `--wal-path`/`store.PersistentStore` (see "Collector & Store" above),
-  but that's a single append-only file with no concurrent-writer
-  protocol, so it doesn't make a *second concurrent replica* safe; two
-  `cmd/api` processes writing the same WAL file would corrupt it. Scaling
-  `cmd/api` out would need a real shared backend (behind the same
-  `store.Store` interface, which was kept behind an interface for exactly
-  this reason) or a WAL-per-replica-plus-merge scheme, neither of which
-  this pass implements. The Helm chart now `fail`s its own render if
-  `api.replicaCount` is ever set to anything but `1` (see "Trade-offs"
-  above), so this stays a documented design boundary rather than a value
-  someone could quietly set wrong and get silently inconsistent query
-  results from (no scheduling conflict to notice it by, unlike the PVC
-  case below, if `api.persistence.enabled` were also off).
-- ~~The WAL file only grows~~ - fixed: see "Compaction" above
-  (`WAL.Compact`, called automatically after every replay and optionally
-  on `--wal-compact-interval`).
-- The api pod's PVC is annotated `helm.sh/resource-policy: keep` (see
-  `deployments/helm/gpu-telemetry/templates/api-pvc.yaml`) so a `helm
-  uninstall`, or toggling `api.persistence.enabled` back to `false`,
-  doesn't delete it or the telemetry on it - but that also means it's
-  never cleaned up automatically either; deliberately discarding old
-  telemetry needs an explicit `kubectl delete pvc`.
-- If `api.persistence.enabled` (the chart's default) and the cluster has
-  no usable `StorageClass` (no default, and `api.persistence
-  .storageClassName` wasn't set to one that exists), nothing fails
-  loudly: `helm install`/`upgrade` only create objects, they don't wait
-  for them, so the PVC is created but stays `Pending` forever and the
-  api pod never schedules - `kubectl get pvc,pods` is how you'd notice
-  (also printed in `NOTES.txt` after every install/upgrade). Not
-  something the chart can safely detect and fail on at render time
-  (`helm template`/`helm lint` run with no cluster connection at all, so
-  there's no reliable "no default StorageClass" signal available then
-  that wouldn't also misfire during every offline render) - documented
-  instead.
-- In the default install, the broker is a single replica (a single point
-  of failure), and partition assignment is static (set by replica count).
-  `broker.ha.enabled` adds a synchronously replicated standby, and
-  `collector.mode: group` gives broker-managed partition leases with live
-  rebalancing.
-- Collector→API ingestion is at-least-once, not exactly-once: a collector
-  that times out waiting for an ingest ack but whose write actually landed
-  will retry. `MemoryStore.Put` now dedupes retries that are identical in
-  `(uuid, metric_name, timestamp)` (see "Bounded retention" /
-  "Idempotent writes" above), so a retried sample overwrites in place
-  rather than double-counting - but a retry that legitimately carries a
-  *different* value for the same instant (e.g. a collector that reads a
-  changed value on redelivery) will silently win over whichever write
-  landed last, since there's no vector clock or write-time tiebreaker to
-  distinguish "retry of the same observation" from "a newer observation
-  that happens to share a timestamp".
-- ~~A collector's `Nack`-triggered redelivery had no backoff~~. Fixed: the
-  collector now backs off exponentially (100 ms → 5 s) after a failed store
-  write (`TestPartitionConsumerBacksOffAndRedeliversOnWriteFailure`). The
-  original note follows for the record. A collector's `Nack`-triggered
-  redelivery of a message whose write to the API failed had no backoff: if the API is down for a sustained
-  period, the collector retries as fast as the broker will redeliver,
-  observed live at ~57k redelivery attempts in under 10 seconds against a
-  deliberately-killed API (`docs/TEST_REPORT.md`). This is distinct from
-  - and smaller in impact than - the live-broker-connection-loss busy
-  loop fixed in PROMPTS_LOG.md Entry 7 (which had no backoff at all and
-  never recovered without a manual restart): here the broker's own
-  bounded buffer and `Nack`'s best-effort semantics already cap how fast
-  this can spin, and it resolves itself the moment the API comes back,
-  but it would still be worth a capped backoff if this were hardened
-  further.
-- ~~A collector that crashed mid-batch lost that batch.~~ Fixed: the
-  broker now tracks in-flight messages and redelivers them after the
-  visibility timeout, or immediately when a consumer-group member's lease
-  expires (`TestCrashedConsumerBatchIsRedelivered`,
-  `TestExpiredMemberIsReassignedAndItsBatchRedelivered`). A collector
-  that loses its broker connection mid-batch still retries the store
-  write itself. docs/DESIGN_ANALYSIS.md section 2 has the full
-  failure-mode table.
-- HA replication is synchronous only to *in-sync* standbys: a standby
-  that stops pulling for 5 s is dropped from the sync set, so that a dead
-  standby can't stall ingest. A leader failure inside that window can
-  lose the writes accepted during it. This is alerted on, and
-  docs/PRODUCTION.md "Limits of the HA design" covers it.
-- WAL replay tolerates corruption: torn, garbage or over-long lines are
-  skipped, counted and logged rather than failing startup. Skipped lines
-  are, by definition, entries that can't be recovered.
-- Per-GPU retention is bounded (`--max-samples-per-gpu`, default 10000):
-  queries and summaries only ever see the most recent window of samples
-  for a given GPU, not its full lifetime history, once that cap is
-  exceeded. `SampleCount`/`total_samples` aren't reduced by eviction
-  within a process, but after a restart they're rebuilt from the
-  compacted WAL, so they then equal the retained count (see "Bounded
-  retention" above).
-- `GET /api/v1/gpus/{id}/telemetry` resolves `{id}` against `uuid` first,
-  then falls back to `gpu_id` only if exactly one known GPU has it -
-  `gpu_id` repeats across hosts (every host has a "gpu 0"), so an ambiguous
-  `gpu_id` returns `409 Conflict` rather than guessing which host was
-  meant. Callers that care about a specific host should query by `uuid`.
+### Backpressure and memory bounds
 
-### Production hardening pass
+Every buffer in the pipeline has a limit:
 
-A later pass (PROMPTS_LOG.md Entries 10+) closed several gaps a
-production deployment - as opposed to this exercise's original scope -
-would need. What changed, and what's a documented recommendation instead
-of a code change:
+| Where | Bound | Approximate memory |
+|---|---|---|
+| Broker queue | `pipeline.bufferSize` ready messages per partition (default 256); `Publish` blocks beyond it | `partitions × bufferSize × ~300 B` |
+| RPC batches | 4,096 messages per call | |
+| Collector batch | `collector.batchSize` (default 100) | |
+| API ingest | 1,000 entries / 4 MiB per request (`413` beyond) | |
+| API store | `--max-samples-per-gpu` (default 10,000), oldest evicted | `GPUs × maxSamplesPerGPU × ~450 B` |
 
-- **Liveness, done properly.** Every component's `livenessProbe` used to
-  be removed entirely (Entry 8) because the only signal available
-  (`/healthz`'s readiness flag) legitimately goes "not ready" during a
-  normal reconnect, and a liveness probe watching that would kill a
-  healthy, correctly-retrying pod. Now there's a real, separate signal:
-  `internal/healthz.Server.Beat()`/`StartSelfBeat` track actual forward
-  progress (a published row, a fetch attempt, a retry - not just
-  "ready"), exposed as `/livez`, and `cmd/api` gets its own `/livez` that
-  calls into the store (unlike `/healthz`, which never touches it and so
-  can't see a wedged lock). `livenessProbe` is back in the chart,
-  pointed at `/livez`, not `/healthz`.
-- **Structured logging.** Every `log.Printf`/`log.Fatalf` call across
-  `cmd/*` and `internal/apiserver` is now `log/slog` with a JSON handler
-  (stdlib, no new dependency) - queryable by field (`collector_id`,
-  `partition`, `err`, ...) rather than grepped by substring.
-- **Observability.** `internal/mq`'s per-partition `Stats()` (buffered/
-  capacity/delivered/acked/nacked/dropped) existed but was never exposed
-  anywhere; the broker now serves it as JSON on `GET /stats` (on the same
-  `--health-addr` listener, no new port).
-- **Durability.** See "Collector & Store" above - `--wal-path`, on by
-  default in the chart via a PVC.
-- **Resource requests/limits** are set for every component (previously
-  `resources: {}` everywhere - no scheduling guarantee, no OOM ceiling).
-- **PodDisruptionBudget**, one per component (`maxUnavailable: 1`, not
-  `minAvailable` - every component here is single-replica per shard, and
-  a `minAvailable: 1` PDB on a 1-replica workload can never be
-  voluntarily disrupted at all, which blocks legitimate node drains
-  forever waiting on a budget that can never be satisfied).
-- **`checksum/config` annotations** on broker/collector/streamer (not
-  `cmd/api`, which takes no ConfigMap values) so a `helm upgrade` that
-  only changes a ConfigMap value (e.g. `pipeline.interval`) actually
-  rolls the pods that read it, instead of silently not taking effect
-  until something else happened to restart them.
-- **Optional API-key auth** (`api.auth.enabled`, off by default so the
-  documented zero-config curl workflow keeps working) on the public query
-  endpoints via `X-API-Key`, constant-time-compared
-  (`internal/apiserver/auth.go`). Deliberately *not* extended to the
-  internal ingest endpoint - that's a cluster-internal trust boundary,
-  better enforced with a `NetworkPolicy` restricting who can reach it
-  than by distributing the same key to every collector too (not
-  implemented in that pass; there is now an opt-in `networkPolicy.enabled`,
-  see "Observability, shutdown, security & scale pass" below).
-- **TLS: recommended at the ingress/mesh layer, not implemented in-app.**
-  (Since then, the opt-in Envoy sidecar, `api.envoy.tls`, terminates TLS
-  or mTLS in the api pod without touching the app; see below.)
-  Terminating TLS inside `cmd/api` would mean this repo owning
-  certificate issuance, rotation and Secret-mounting - solved better and
-  more conventionally by an Ingress controller (`cert-manager` +
-  ingress-nginx, say) or a service mesh sidecar in front of the plain-HTTP
-  `ClusterIP` Service already here, which is what a real cluster would
-  put in front of any internal HTTP service, not just this one.
-- **HPA: deliberately not added *for static shards*, because it doesn't
-  fit them** (since then, `collector.mode: group` makes collectors one
-  scalable Deployment, with an optional HPA or KEDA ScaledObject). A `HorizontalPodAutoscaler` scales the `replicas` field
-  of *one* Deployment/StatefulSet; `cmd/streamer`/`cmd/collector` are N
-  independent single-replica Deployments (one per shard, with
-  `--shard-index` baked in at template time - see "Trade-offs" above), so
-  there's no single object an HPA could resize - it would need to create
-  or delete whole Deployments, which isn't what an HPA does. Making these
-  genuinely HPA-compatible would mean a real architectural change (e.g. a
-  StatefulSet with ordinal-derived shard indices, replacing the
-  `helm upgrade --set replicaCount=N` scaling model this chart uses
-  today) - out of scope here; adding an HPA object that doesn't actually
-  work would be worse than not having one.
+A slow collector tier slows the streamers, by design: producers wait rather
+than the broker running out of memory. A too-small buffer means a brief
+collector hiccup stalls the streamers sharing that partition. The chart
+sets `GOMEMLIMIT` from each pod's memory limit, so the Go runtime collects
+garbage before the kernel's OOM killer acts.
 
-### Observability, shutdown, security & scale pass
+### Availability & consistency
 
-A further pass covered seven areas.
-**[docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) has the full analysis
-and every measured number**; in summary:
+**Default install (single node).**
+- **Broker.** One replica. On SIGTERM it drains, so no message is dropped
+  on a graceful restart. A crash loses whatever was still queued, and
+  streamers count those rows as publish failures.
+- **API.** One replica, with a WAL on a PVC. A write is fsync'd before the
+  API acknowledges it, so it survives a restart.
+- **Streamers and collectors.** Stateless. Each reconnects on its own when
+  the broker comes back. Kubernetes restarts a failed shard with the same
+  shard index. A crashed collector's batch is redelivered after the
+  visibility timeout.
 
-- **Logging.** `--log-level=debug|info|warn|error` on every binary (chart
-  `pipeline.logLevel`), with one level policy (`internal/logging`):
-  - INFO is lifecycle events plus time-based progress summaries with
-    rates (`--progress-interval`).
-  - DEBUG is per-row, per-message and per-ingest-request detail.
-  - Internal ingest and probe requests no longer log at INFO; previously
-    the API logged one line per telemetry row.
-  - The broker also serves Prometheus `/metrics`, with queue depth per
-    partition.
-- **Graceful shutdown.** Real bugs fixed (the full list of seven findings
-  is in the doc), including:
-  - `cmd/api` exited before `Shutdown`/WAL close finished.
-  - A collector could lose a message the broker had already dequeued for
-    a cancelled fetch.
-  - The broker dropped its buffers on every restart; it now drains.
-  - A deleted or evicted api pod's replacement could replay and compact
-    the WAL while the old pod was still writing, losing those writes. A
-    `flock` on the WAL now enforces a single writer.
+**Production install** (`values-production.yaml`):
+- **Broker.** A leader and a standby, elected through a Kubernetes Lease.
+  - The leader replicates every operation to the standby before
+    acknowledging a publish.
+  - A graceful stop hands over immediately. A crash fails over once the
+    lease expires; about 25–30 s of publish failures was measured.
+  - The broker Service has no selector. The leader points its EndpointSlice
+    at itself, so both pods stay Ready (rollouts and PDBs work) while
+    traffic reaches only the leader.
+- **API.** A StatefulSet of 3, each replica with its own WAL.
+  - The leader writes and replicates synchronously before answering.
+  - Standbys serve reads and forward writes to the leader.
+- **Takeover.** Only a replica holding a complete, up-to-date copy may take
+  over. A restarted leader can't reclaim leadership with empty state.
+- **Collectors.** A consumer group, so a crashed collector's partitions are
+  reassigned within the session timeout.
 
-  Grace periods are now set in the chart and validated against the drain
-  and shutdown timeouts at render time.
-- **Security.**
-  - A restricted Pod Security Standard by default on every pod:
-    non-root, `readOnlyRootFilesystem`, all capabilities dropped,
-    `seccompProfile: RuntimeDefault`.
-  - Opt-in OAuth 2.0 / OIDC bearer tokens (`api.oidc.*`): JWKS discovery
-    and rotation; `iss`/`aud`/`exp`/`nbf`/scope checks; asymmetric
-    algorithms only.
-  - Opt-in NetworkPolicies (`networkPolicy.enabled`) fencing the broker
-    and the unauthenticated ingest endpoint.
-- **Envoy sidecar** (`api.envoy.enabled`): TLS or mTLS, timeouts, retries,
-  JSON access logs, and a hard 403 on `/internal/*` at the edge.
-- **Blue/green** (`blueGreen.slot` plus a `blueGreen.routerOnly` release):
-  two independent slot releases and a router Service, cut over atomically
-  with one `helm upgrade`, without sharing a WAL or shard indices.
-- **gRPC vs `net/rpc` vs REST.** The per-call round trip was the
-  bottleneck, not the encoding, so batching captured about 98% of the
-  available gain without changing transports. gRPC is recommended first
-  for a streaming broker consume path, not as a blanket rewrite.
-- **Scale.**
-  - `make bench` runs per-layer benchmarks; `make loadtest` (`cmd/loadgen`)
-    runs the real broker, collector loop and API end to end.
-  - Batching took end-to-end throughput from about 6.3k to about 650k
-    msgs/s on one machine. A 2 GB run (12.95M rows) sustained 654k msgs/s
-    with bounded memory.
-  - With the WAL: 213 → 72k msgs/s.
-  - The analysis covers what "nanoseconds" really applies to (atomics:
-    4 ns; an RPC: 100 µs; an fsync: 4 ms), sizing formulas, and what
-    1M/s and 10M/s would actually require.
-- **Dynamic scaling and FIFO.** Why static shards can't be driven by an
-  HPA, and the design for queue-depth autoscaling (consumer groups and
-  leases, using the new `/metrics`). Why per-GPU ordering, not strict
-  FIFO, is the right guarantee, and where Nack reordering is absorbed by
-  the time-sorted store.
+**Consistency.**
+- **Delivery is at-least-once, end to end.** Duplicates can come from a
+  redelivery, a retry or a failover; they are absorbed by the store's
+  `(uuid, metric_name, timestamp)` dedup.
+- **Ordering.** It is per GPU, through the partition key. Redeliveries are
+  absorbed by the time-sorted store.
+- **Same-instant writes.** Two writes with the same key but different
+  values resolve as last-write-wins. There is no vector clock to tell a
+  retry from a new observation that happens to share a timestamp.
 
-### Pushing images to a registry / Artifactory
+The HA design has known limits. They are listed under
+[Known limitations](#known-limitations) and explained in
+[docs/PRODUCTION.md](docs/PRODUCTION.md) "Limits of the HA design".
 
-Every verification in this repo (`PROMPTS_LOG.md`, `docs/K8S_E2E_REPORT*
-.md`) deployed locally: `make docker-build` followed by
-`eval $(minikube docker-env)` (or `kind load docker-image`), so the three
-images are built directly into the cluster's own container runtime and
-`values.yaml`'s bare `repository:tag` (no registry host) resolves them
-with no push step at all. That's deliberate for this exercise and not a
-gap to fix - nothing in the brief asks for a registry, and local
-build-and-load is the simplest path to "see it actually running."
+### Security
 
-For a real remote cluster (not local minikube/kind), the images do need
-to go somewhere that cluster can reach - a container registry, which can
-be a public one (GitHub Container Registry, Docker Hub) or a private one
-(an internal Artifactory/Harbor/Nexus instance):
+- **Pods** run under the restricted Pod Security Standard: non-root,
+  read-only root filesystem, all capabilities dropped, `RuntimeDefault`
+  seccomp.
+- **Internal mTLS** (`tls.enabled`, cert-manager or an existing Secret)
+  covers every internal connection: streamer and collector to broker, and
+  standby to leader.
+  - The broker requires a client certificate.
+  - The api requires one on the ingest endpoint only, so probes and public
+    clients still work.
+- **Public API** authentication: an API key (`api.auth`), OIDC bearer
+  tokens (`api.oidc`), or both.
+- **NetworkPolicies** (`networkPolicy.enabled`) restrict who can reach the
+  broker, the ingest endpoint and the replication port.
+- **Envoy sidecar** (optional, `api.envoy.enabled`): TLS or mTLS at the edge,
+  timeouts, retries and access logs, and a hard `403` on `/internal/*`.
 
-```sh
-make docker-build
-V=$(cat VERSION)   # the tag the chart deploys by default (its appVersion)
-for c in streamer collector api; do
-  docker tag  gpu-telemetry-$c:$V <registry>/<path>/gpu-telemetry-$c:$V
-  docker push <registry>/<path>/gpu-telemetry-$c:$V
-done
+See [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) sections 3–4 and
+[docs/PRODUCTION.md](docs/PRODUCTION.md) "Security".
 
-helm install gpu-telemetry deployments/helm/gpu-telemetry \
-  --set global.imageRegistry=<registry>/<path>
-```
+### Observability
 
-`global.imageRegistry` (added alongside this pass) is read by every
-component's image reference (`templates/_helpers.tpl`'s
-`gpu-telemetry.image`), so this is the one value to set rather than
-overriding `streamer.image.repository`/`collector.image.repository`/
-`api.image.repository` separately. If your registry needs
-authentication, create a pull secret (`kubectl create secret
-docker-registry regcred ...`) and pass `--set
-global.imagePullSecrets[0].name=regcred`; every pod template references
-it.
+- **Logs.** JSON logs on every binary through `log/slog`, with
+  `--log-level=debug|info|warn|error`:
+  - INFO is lifecycle events and periodic progress summaries with rates.
+  - DEBUG is per-message and per-request detail.
+- **Metrics.** Every component serves Prometheus `/metrics`:
+  - queue depth, in-flight and redelivered messages per partition;
+  - collector and streamer counters;
+  - API request counts and latency per route;
+  - HA leader and in-sync-standby gauges.
+- **Broker stats.** The broker also serves per-partition stats as JSON on
+  `/stats`.
+- **Alerts.** The chart can install a PrometheusRule
+  (`metrics.prometheusRule.enabled`): no broker leader, no in-sync standby,
+  queue backlog, sustained redeliveries, lost entries, and API errors.
 
-## Repository layout
+The full metric list is in [docs/PRODUCTION.md](docs/PRODUCTION.md)
+"Observability".
 
-```
-cmd/streamer/     entrypoint: stream a CSV shard over the queue
-cmd/collector/    entrypoint: either --role=broker (host the queue) or
-                  --role=collector (consume + forward to the API)
-cmd/api/          entrypoint: REST API gateway (swag-annotated)
-internal/mq/      the custom message queue (library + net/rpc transport)
-internal/telemetry/ CSV row model, loader, sharding, streaming loop
-internal/store/   typed telemetry entry, in-memory store, HTTP writer
-internal/apiserver/ HTTP handlers, swag annotations, logging middleware, auth
-internal/collector/ the collector's batched consume loop (shared with cmd/loadgen)
-internal/healthz/ opt-in /healthz endpoint for the streamer/collector/broker
-internal/logging/ --log-level parsing, JSON slog setup, periodic progress logs
-internal/oidc/    stdlib-only OAuth2/OIDC JWT bearer-token verifier (JWKS)
-cmd/loadgen/      end-to-end load generator / benchmark harness
-docs/             test reports and docs/DESIGN_ANALYSIS.md
-api/              generated OpenAPI spec (swagger.json / swagger.yaml)
-data/             sample DCGM CSVs used by the streamer
-deployments/docker/ one Dockerfile per binary + a docker-compose.yml for local use
-deployments/helm/gpu-telemetry/ Helm chart for the whole stack
-```
+### Performance
 
-## Build & test
+Measured on one machine with `make loadtest`, which runs the real broker,
+collector loop and API end to end:
+
+| Run | Throughput |
+|---|---|
+| 1M messages, in memory | about 634k msgs/s end to end |
+| 2 GB (12.95M rows), in memory | 654k msgs/s sustained, with bounded memory |
+| With the WAL (fsync per batch) | about 72k msgs/s |
+| Before batching (one RPC per message) | about 6.3k msgs/s |
+
+The per-call round trip was the bottleneck, not the encoding. Batching
+captured about 98% of the available gain without changing transport, so
+gRPC is recommended for a streaming consume path rather than as a blanket
+rewrite. [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) sections 5–6
+have the analysis, sizing formulas, and what 1M/s and 10M/s would take.
+
+### Known limitations
+
+- **The store is in memory per API replica,** bounded by retention.
+  - Fleets beyond a few hundred GPUs at full retention need a time-series
+    database behind the `store.Store` interface.
+  - Write throughput is one replica's, even in HA mode.
+- **HA replication is synchronous only to *in-sync* standbys.** A standby
+  that stops pulling for 5 s is dropped from the sync set, so a dead standby
+  can't stall ingest. If the leader fails inside that window, writes
+  accepted in it can be lost. This is alerted on.
+- **A Lease is not a quorum.** Split-brain is prevented by the Kubernetes
+  API server and by a leader stepping down when it can't renew, not by
+  voting between replicas.
+- **If every replica restarts at once,** none holds an up-to-date copy.
+  After a cold-start grace of twice the lease duration, any replica takes
+  over, and unreplicated data can be lost (logged at WARN).
+- **Failover takes about 25–30 s** after a crash. Streamers drop the rows
+  they can't publish in that window.
+- **Default single-node install:**
+  - the broker is a single point of failure: a crash loses queued messages;
+  - static shards rebalance only on `helm upgrade`;
+  - `api.replicaCount` must be 1 unless `api.ha.enabled`, and the chart
+    enforces it.
+- **The api PVC survives `helm uninstall`.** It is annotated
+  `helm.sh/resource-policy: keep`. Removing the data needs an explicit
+  `kubectl delete pvc`.
+- **A missing StorageClass fails silently.** With no default StorageClass
+  (and none set in `api.persistence.storageClassName`), the PVC stays
+  `Pending` and the api pod never schedules. `kubectl get pvc,pods` shows
+  it, and `NOTES.txt` says so.
+- **WAL lines skipped during replay** because they were corrupt can't be
+  recovered.
+- **Retention limits queries.** Queries and summaries see at most the last
+  `--max-samples-per-gpu` samples of each GPU, not its full history.
+- **`{id}` in `/telemetry` resolves as a `uuid` first,** then as a
+  `gpu_id` only if exactly one GPU has it. Every host has a "gpu 0", so an
+  ambiguous id returns `409`; query by `uuid` to be specific.
+- **No image signing or scanning,** and no secret rotation beyond what
+  cert-manager does for the internal certificate.
+
+## Build & run
+
+### Prerequisites
+
+| Tool | Needed for |
+|---|---|
+| Go ≥ 1.23 (images build with 1.27) | building and testing |
+| `make`, `curl` | the commands below |
+| Docker | `make docker-build` and Docker Compose |
+| A Kubernetes cluster (minikube or kind), `kubectl`, Helm ≥ 3.14 | the Helm install |
+| Python 3 with PyYAML | `make helm-check` only |
+
+### Build & test
 
 ```sh
 go mod tidy          # stdlib only - no external modules, this is a no-op
-make build            # -> bin/streamer, bin/collector, bin/api
-make test             # go test -race -cover ./... + a total coverage line
-make bench            # per-layer micro-benchmarks (see docs/DESIGN_ANALYSIS.md)
-make loadtest         # end-to-end load test; e.g. make loadtest LOADGEN_ARGS="--bytes=2GB"
-make openapi          # (re)generate api/swagger.json and api/swagger.yaml via swag
-make docker-build      # build the three container images (tagged VERSION and latest)
-make helm-check       # helm lint + 514 chart option combinations (needs a cluster for the schema check)
+make build           # -> bin/streamer, bin/collector, bin/api
+make test            # go test -race -cover ./... + a total coverage line
+make bench           # per-layer micro-benchmarks (see docs/DESIGN_ANALYSIS.md)
+make loadtest        # end-to-end load test; e.g. make loadtest LOADGEN_ARGS="--bytes=2GB"
+make openapi         # (re)generate api/swagger.json and api/swagger.yaml via swag
+make docker-build    # build the three container images (tagged VERSION and latest)
+make helm-check      # helm lint + 514 chart option combinations (needs a cluster for the schema check)
 ```
 
-`make test` runs every package's unit tests with the race detector (215
-top-level tests, zero race warnings as of this pass). Per-package coverage
-(`internal/healthz` varies by about ±1% between runs, because some of its
-paths are timing-dependent):
+`make openapi` installs a pinned `swag` into `$GOPATH/bin` on first use, so
+there is no manual tool step.
+
+`make test` runs 215 top-level tests with the race detector. Coverage
+(`internal/healthz` varies by about ±1% between runs because some paths are
+timing-dependent):
 
 | Package | Coverage |
 |---|---|
@@ -768,72 +494,70 @@ paths are timing-dependent):
 | `cmd/streamer` | 9.4% |
 | **total** | **70.2%** |
 
-The low `cmd/*` numbers are flag parsing and process wiring: HA and TLS
-setup, signal handling, the broker's EndpointSlice loop. That code is
-exercised by the live and CI end-to-end runs (`scripts/e2e-k8s.sh`) rather
-than unit tests; the logic it wires together lives in the `internal/*`
-packages above.
+The `cmd/*` packages are flag parsing and process wiring: HA and TLS setup,
+signal handling, the broker's EndpointSlice loop. Their testable seams
+(flag validators, `buildServer`, graceful `serve`, broker dial retry) have
+unit tests. The rest binds real sockets and waits on OS signals, so it is
+exercised by the end-to-end runs (`scripts/e2e-k8s.sh`) instead. The logic
+it wires together lives in the `internal/*` packages above.
 
-The three `cmd/*` packages are thin flag-parsing `main` functions over
-already-tested internal packages; each now also has direct unit coverage
-of its testable seams (`cmd/api`'s `buildServer`, `cmd/collector`/
-`cmd/streamer`'s `validateShardCount`/`validateRole` flag validators and
-`dialBrokerWithRetry`, `cmd/api`'s graceful-shutdown `serve`, and
-`cmd/collector`'s `/metrics` formatter; the consume loop itself moved to
-`internal/collector`), plus
-`internal/mq`'s `IsConnectionLost`, but `main()` itself - which binds real
-sockets, dials a real broker, and blocks on OS signals - is intentionally
-left to the live smoke test below rather than mocked out. Total coverage
-reads slightly lower than earlier passes specifically because of this:
-the reconnect-on-live-connection-loss loops added to `cmd/streamer`'s and
-`cmd/collector`'s `main()` (PROMPTS_LOG.md Entry 7) add lines that only a
-live broker restart exercises, which is deliberately not force-fit into a
-unit test - see "Use of AI assistance" below for how that fix was
-actually verified instead.
+**CI** (`.github/workflows/ci.yml`) runs on every push:
+- unit tests on Go 1.23 (`go.mod`'s minimum) and the latest stable Go;
+- `make helm-check` against a real API server;
+- end-to-end tests on a 3-node kind cluster with Calico:
+  - the README install, scaled to 10/10;
+  - the production overlay with leader kills, a collector crash, and
+    NetworkPolicy, mTLS and no-data-loss checks;
+  - a 10-minute soak with repeated failovers.
 
-`make openapi` installs `swag` (pinned version) into `$GOPATH/bin` on
-first use - no manual tool installation step is required.
-
-## Production deployment
-
-The steps below install the simple single-node demo. For a real cluster,
-use the production overlay:
+### Run locally
 
 ```sh
-helm install gpu-telemetry deployments/helm/gpu-telemetry \
-  -f deployments/helm/gpu-telemetry/values-production.yaml \
-  --set tls.certManager.issuerRef.name=<your-cluster-issuer>
+make build
+
+./bin/collector --role=broker --listen-addr=:9090 --partitions=4 &
+./bin/api --addr=:8080 &
+./bin/collector --role=collector --broker-addr=localhost:9090 \
+  --api-addr=http://localhost:8080 --shard-index=0 --shard-count=1 &
+./bin/streamer --csv=data/dcgm_metrics_20261216_current_date.csv \
+  --broker-addr=localhost:9090 --interval=50ms --shard-index=0 --shard-count=1 &
 ```
 
-It enables:
-- broker leader/standby HA;
-- a 3-replica api with synchronous replication;
-- collectors in a consumer group with an HPA;
-- internal mTLS via cert-manager;
-- NetworkPolicies and Prometheus alert rules;
-- streamers scraping NVIDIA dcgm-exporter on every GPU node.
+Then query it as shown in
+[User workflow & API examples](#user-workflow--api-examples). Stop with
+`SIGINT` or `SIGTERM`; every process logs a clean shutdown.
 
-[docs/PRODUCTION.md](docs/PRODUCTION.md) covers prerequisites, failover
-behaviour and its limits, scaling, metrics, upgrades, backup and a runbook.
-
-Every push runs CI (`.github/workflows/ci.yml`):
-- unit tests on both `go.mod`'s minimum (Go 1.23) and the latest stable Go;
-- `make helm-check` (19 must-fail validations and 514 option combinations
-  validated against a real API server);
-- end-to-end tests on a 3-node kind cluster with Calico
-  (`scripts/e2e-k8s.sh`): the README install; the production overlay
-  with leader kills, a collector crash, NetworkPolicy and mTLS checks, and
-  a no-data-loss check; and a 10-minute soak with repeated failovers.
-
-## Installation workflow (Kubernetes / Helm)
-
-Assumes a cluster already exists and `kubectl`/`helm` point at it (e.g.
-`minikube start` or `kind create cluster` first, if you don't have one yet).
+Useful extras:
 
 ```sh
-# Local minikube/kind: load the images into the cluster's own runtime -
-# no registry needed. For a remote cluster instead, see "Architecture &
-# design considerations" > "Pushing images to a registry / Artifactory".
+# Broker/collector health and stats (needs --health-addr, e.g. --health-addr=:9190 on the broker):
+curl http://localhost:9190/stats    # per-partition depth, in-flight, delivered, acked, nacked, redelivered
+curl http://localhost:9190/metrics  # the same, in Prometheus text format
+
+# Per-message diagnostics on any binary (default is info):
+./bin/collector --role=collector --log-level=debug ...
+
+# Self-contained end-to-end load test (starts its own broker, collectors and api):
+go run ./cmd/loadgen --messages=1000000   # or --bytes=2GB, --rate=100000 --duration=30s, --wal
+```
+
+### Docker Compose
+
+Builds all three images and runs one broker, two collector shards, two
+streamer shards and the API, with the API on `localhost:8080`:
+
+```sh
+docker compose -f deployments/docker/docker-compose.yml up --build
+```
+
+### Kubernetes (Helm)
+
+Assumes a cluster exists and `kubectl`/`helm` point at it (for example,
+`minikube start` or `kind create cluster`).
+
+```sh
+# Local minikube: build the images straight into the cluster's runtime -
+# no registry needed. (For a remote cluster, see "Pushing images" below.)
 eval $(minikube docker-env) && make docker-build
 # kind instead (the chart deploys the VERSION tag, 1.0.0, by default):
 #   make docker-build && kind load docker-image \
@@ -846,201 +570,340 @@ helm install gpu-telemetry deployments/helm/gpu-telemetry \
 kubectl port-forward svc/gpu-telemetry-gpu-telemetry-api 8080:8080
 ```
 
-Scaling streamers/collectors (up to 10 each, per the exercise's cap) is a
-`helm upgrade gpu-telemetry deployments/helm/gpu-telemetry
---reset-then-reuse-values --set streamer.replicaCount=... --set
-collector.replicaCount=...` away - each replica is rendered as its own
-single-replica Deployment with `--shard-index` baked into its args at
-template time, so no manual per-replica configuration, and no particular
-Kubernetes version's downward-API surface, is needed.
-
-**Upgrading an existing release:** use `--reset-then-reuse-values`
-(Helm ≥ 3.14), not `--reuse-values`. `--reuse-values` reuses *only* the
-release's stored values, so values keys added by a newer chart don't exist
-at all, and the templates fail with a nil-pointer error. This was reproduced
-upgrading a release installed from an older version of this chart.
-`--reset-then-reuse-values` starts from the new chart's defaults, then
-applies the release's previous values and any `--set`.
-
-## Sample user workflow
-
-Locally, without Kubernetes:
+**Scaling** streamers and collectors, up to 10 each:
 
 ```sh
-make build
+helm upgrade gpu-telemetry deployments/helm/gpu-telemetry --reset-then-reuse-values \
+  --set streamer.replicaCount=10 --set collector.replicaCount=10
+```
 
-./bin/collector --role=broker --listen-addr=:9090 --partitions=4 &
-./bin/api --addr=:8080 &
-./bin/collector --role=collector --broker-addr=localhost:9090 \
-  --api-addr=http://localhost:8080 --shard-index=0 --shard-count=1 &
-./bin/streamer --csv=data/dcgm_metrics_20261216_current_date.csv \
-  --broker-addr=localhost:9090 --interval=50ms --shard-index=0 --shard-count=1 &
+Each shard is its own single-replica Deployment with `--shard-index` in
+its args, so no per-replica configuration is needed.
 
+**Upgrade with `--reset-then-reuse-values`** (Helm ≥ 3.14), not
+`--reuse-values`. `--reuse-values` uses *only* the release's stored values,
+so any values key added by a newer chart is missing and the templates fail
+with a nil-pointer error; this was reproduced upgrading from an older
+chart. `--reset-then-reuse-values` starts from the new chart's defaults,
+then applies the release's values and your `--set`s.
+
+**Uninstall** with `helm uninstall gpu-telemetry`. The api PVC is kept on
+purpose; delete it with `kubectl delete pvc` to discard the data.
+
+The chart's main knobs (all in `values.yaml`):
+- `pipeline.partitions`, `pipeline.bufferSize`, `pipeline.interval`,
+  `pipeline.logLevel`;
+- per-component `image.repository`/`tag`/`pullPolicy`, `resources` and
+  probes;
+- `api.persistence.*`, `api.auth.*`, `api.oidc.*`;
+- `collector.mode`, `networkPolicy.enabled`, `tls.*`, `metrics.*`.
+
+Every install also gets:
+- resource requests and limits on every pod;
+- one PodDisruptionBudget per component;
+- `checksum/config` annotations, so a ConfigMap-only change still rolls
+  the pods;
+- termination grace periods that the render checks against the drain and
+  shutdown timeouts.
+
+### Pushing images to a registry
+
+Local minikube and kind need no registry, since the images are built into
+or loaded onto the cluster. A remote cluster needs the images in a
+registry it can reach: a public one (GHCR, Docker Hub) or a private one
+(Artifactory, Harbor, Nexus):
+
+```sh
+make docker-build
+V=$(cat VERSION)   # the tag the chart deploys by default (its appVersion)
+for c in streamer collector api; do
+  docker tag  gpu-telemetry-$c:$V <registry>/<path>/gpu-telemetry-$c:$V
+  docker push <registry>/<path>/gpu-telemetry-$c:$V
+done
+
+helm install gpu-telemetry deployments/helm/gpu-telemetry \
+  --set global.imageRegistry=<registry>/<path>
+```
+
+`global.imageRegistry` applies to every component's image. For a registry
+that needs authentication, create a pull secret (`kubectl create secret
+docker-registry regcred ...`) and add
+`--set global.imagePullSecrets[0].name=regcred`.
+
+### Production deployment
+
+```sh
+helm install gpu-telemetry deployments/helm/gpu-telemetry \
+  -f deployments/helm/gpu-telemetry/values-production.yaml \
+  --set tls.certManager.issuerRef.name=<your-cluster-issuer>
+```
+
+The production overlay enables:
+- broker leader/standby HA;
+- a 3-replica api with synchronous replication;
+- collectors in a consumer group with an HPA;
+- internal mTLS via cert-manager;
+- NetworkPolicies and Prometheus alert rules;
+- streamers scraping dcgm-exporter on every GPU node.
+
+[docs/PRODUCTION.md](docs/PRODUCTION.md) covers its prerequisites
+(cert-manager, a NetworkPolicy-enforcing CNI, dcgm-exporter), failover
+behaviour and its limits, scaling, metrics, upgrades, backup and a runbook.
+
+Other opt-in deployment options:
+- **Envoy sidecar** (`api.envoy.*`).
+- **Blue/green releases** (`blueGreen.slot` plus a `blueGreen.routerOnly`
+  router release). Two independent slot releases sit behind one router
+  Service, cut over with one `helm upgrade`.
+
+Both are described in [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md)
+section 3.
+
+## User workflow & API examples
+
+With the pipeline running (locally, via Compose, or port-forwarded from
+Kubernetes) on `localhost:8080`:
+
+```sh
+# 1. Discover GPUs
 curl http://localhost:8080/api/v1/gpus
 curl "http://localhost:8080/api/v1/gpus?hostname=mtv5-dgx1-hgpu-031"
-# The streamer stamps each row with the *current* time (not the CSV's), so
-# query a window around now - e.g. today in UTC:
+
+# 2. Query one GPU's telemetry in a time window. The streamer stamps each
+#    row with the *current* time (not the CSV's), so query around now -
+#    e.g. today in UTC:
 curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?start_time=$(date -u +%Y-%m-%d)T00:00:00Z&end_time=$(date -u +%Y-%m-%d)T23:59:59Z"
+
+# 3. Narrow by metric, limit the result
 curl "http://localhost:8080/api/v1/gpus/<uuid>/telemetry?metric_name=DCGM_FI_DEV_GPU_UTIL&limit=10"
+
+# 4. Summaries
 curl "http://localhost:8080/api/v1/gpus/<uuid>/summary"
 curl "http://localhost:8080/api/v1/fleet/summary"
-curl http://localhost:8080/livez    # deeper than /healthz - actually calls into the store
 
-# With --api-key set on the api binary (off by default - see
-# "Production hardening pass" above), every curl above except /healthz
-# and /livez needs:
-curl -H "X-API-Key: <key>" http://localhost:8080/api/v1/gpus
-
-# With --health-addr set on the broker/collector (--role=broker shown):
-curl http://localhost:9190/stats    # per-partition queue depth/delivered/acked/nacked/dropped
-curl http://localhost:9190/metrics  # the same, in Prometheus text format
-
-# Per-message diagnostics on any binary (default is info):
-./bin/collector --role=collector --log-level=debug ...
-
-# End-to-end load test (self-contained: starts its own broker/collectors/api):
-go run ./cmd/loadgen --messages=1000000          # or --bytes=2GB, --rate=100000 --duration=30s, --wal
+# 5. Health
+curl http://localhost:8080/healthz   # readiness
+curl http://localhost:8080/livez     # deeper: calls into the store
 ```
 
-Or with Docker Compose (builds all three images and wires one broker, two
-collector shards, two streamer shards and the API together):
+Replace `<uuid>` with a `uuid` from step 1.
+
+| Endpoint | Returns | Optional parameters |
+|---|---|---|
+| `GET /api/v1/gpus` | Known GPUs | `hostname`, `model_name` (exact match) |
+| `GET /api/v1/gpus/{id}/telemetry` | One GPU's entries, ordered by time | `start_time`, `end_time` (inclusive, RFC3339), `metric_name`, `limit` (oldest first) |
+| `GET /api/v1/gpus/{id}/summary` | Per metric: count, min, max, avg, latest value and timestamp | `start_time`, `end_time`, `metric_name` |
+| `GET /api/v1/fleet/summary` | Totals of GPUs, hosts and samples; breakdowns by host and model; hotspots (highest latest temperature, power and utilization) | |
+
+Parameters combine with AND. An empty or whitespace-only parameter counts
+as absent. Errors are JSON `{"error": "..."}`:
+- `400`: an unparseable time, `start_time` after `end_time`, or a
+  non-positive `limit`;
+- `404`: an unknown GPU;
+- `409`: an ambiguous `gpu_id`.
+
+The full spec is in `api/swagger.yaml`.
+
+With API-key auth enabled (`--api-key`, chart `api.auth.enabled`), every
+endpoint except `/healthz` and `/livez` needs the key:
 
 ```sh
-docker compose -f deployments/docker/docker-compose.yml up --build
+curl -H "X-API-Key: <key>" http://localhost:8080/api/v1/gpus
 ```
 
-This exact workflow (broker, api, one collector, one streamer, against the
-real 2,470-row sample CSV) was run manually end-to-end while building this
-project: it streamed 5,209 messages with zero malformed rows and zero
-write errors, `GET /api/v1/gpus` returned 247 distinct GPUs, time-windowed
-queries matched expected inclusive bounds, and `SIGINT` to all four
-processes produced a clean, log-confirmed shutdown with no leftover
-processes.
+With OIDC enabled, send `Authorization: Bearer <jwt>` instead.
 
-It was run again after the telemetry-query/fleet-analytics/storage-
-hardening pass (`PROMPTS_LOG.md` Entry 4), this time for `SIGTERM`: broker,
-api, one collector and one streamer against the same CSV at
-`--interval=50ms`, hit with `curl` against every endpoint above
-(`?hostname=`, `?metric_name=&limit=`, `/summary`, `/fleet/summary`, plus
-a deliberately oversized ingest POST), then `SIGTERM`'d. `limit=0`
-correctly returned `400`; the oversized POST correctly returned `413`;
-`/fleet/summary` reported accurate `total_gpus`/`total_hosts` and a
-populated `hotspots` list; and all four processes logged a clean shutdown
-("shutting down (processed=... malformed=0 write_errors=0)" for the
-collector, matching log lines for the other three) with no leftover
-processes afterward.
+## Repository layout
 
-## Use of AI assistance
+```
+cmd/streamer/        entrypoint: stream a CSV shard (or dcgm-exporter scrapes) over the queue
+cmd/collector/       entrypoint: --role=broker (host the queue) or --role=collector (consume + write to the API)
+cmd/api/             entrypoint: REST API gateway (swag-annotated)
+cmd/loadgen/         end-to-end load generator / benchmark harness
+internal/mq/         the custom message queue: partitions, consumer groups, net/rpc transport
+internal/telemetry/  CSV row model, loader, sharding, streaming loop, dcgm-exporter parser
+internal/collector/  the batched consume loop, static and consumer-group modes
+internal/store/      typed entry, in-memory store, WAL, HTTP writer
+internal/apiserver/  HTTP handlers, swag annotations, middleware, auth
+internal/oidc/       stdlib-only OAuth2/OIDC JWT verifier (JWKS)
+internal/ha/         Kubernetes Lease leader election and the leader EndpointSlice
+internal/replication/ leader->standby replication log, snapshots, epoch fencing
+internal/brokerha/   broker leader/standby built on ha + replication
+internal/apiha/      api leader/standby built on ha + replication
+internal/tlsutil/    internal mTLS configuration
+internal/metrics/    stdlib Prometheus registry
+internal/healthz/    /healthz and /livez for the streamer, collector and broker
+internal/logging/    --log-level parsing, JSON slog, periodic progress logs
+internal/version/    build version (set by ldflags from VERSION)
+api/                 generated OpenAPI spec (swagger.json / swagger.yaml)
+data/                sample DCGM CSVs used by the streamer
+deployments/docker/  one Dockerfile per binary + docker-compose.yml
+deployments/helm/gpu-telemetry/ Helm chart (values.yaml demo, values-production.yaml)
+scripts/             e2e-k8s.sh (kind/minikube end-to-end) and helm-matrix.py (chart combinations)
+docs/                design analysis, production guide, test reports
+spec/                the exercise's specification
+```
+
+## AI-assisted development workflow
 
 This project was built in collaboration with Claude (Anthropic's Claude
-Code). **[`PROMPTS_LOG.md`](PROMPTS_LOG.md) has the verbatim prompt text
-for every round of work** plus a per-prompt breakdown of what was
-generated directly vs. what needed manual intervention; this section is
-the narrative summary. Roughly, by phase:
+Code). **[PROMPTS_LOG.md](PROMPTS_LOG.md) has the verbatim prompt text for
+Entries 1–12**: repository setup, implementation, unit tests, build and
+deployment, and the audits that followed. Each entry has a breakdown of
+what was generated directly and what needed manual intervention. The two
+later passes (5 and 6 under [How the design evolved](#how-the-design-evolved))
+are documented in docs/DESIGN_ANALYSIS.md and docs/PRODUCTION.md instead.
+This section is the narrative summary.
 
-**Repo/project bootstrap.** The initial prompt specified the full
-directory layout (`cmd/streamer`, `cmd/collector`, `cmd/api`,
-`internal/mq`, `internal/telemetry`, `internal/store`,
-`deployments/docker`, `deployments/helm`, `api/`), the Makefile targets,
-and the functional requirements for each component (CSV schema inspection
-via `head -n 5`, the custom-MQ constraints, the streamer/collector/API
-behavior). Claude inspected the CSV schema, read the assignment PDF, and
-then had to make and document several architectural decisions the prompt
-left open - most importantly, *how do three separate OS processes share
-one in-memory queue, and how does a horizontally-scaled collector tier
-share one queryable store, given the layout explicitly has no `cmd/broker`
-and no external database?* The decisions reached (broker-is-a-collector-
-role; collector forwards to API over HTTP rather than owning the store
-directly) are documented above and were made by reasoning through the
-constraints rather than from a single prompt/response - this was the
-highest-judgment part of the build.
+### By phase
 
-**Code bootstrap.** All Go source (`internal/mq`, `internal/telemetry`,
-`internal/store`, `internal/apiserver`, and the three `cmd/*` entrypoints)
-was written directly by Claude from the architecture above, in one
-continuous pass, then compiled and iterated on immediately
-(`go build ./...`, `go vet ./...`) until clean. A follow-up pass (Entry 2
-in `PROMPTS_LOG.md`) replaced the initial hand-rolled OpenAPI generator
-with `swag` annotations, added production HTTP-server timeouts and request
-logging, and renamed the project's GoLand/module identity away from the
-IDE's default "AwesomeProject" placeholder.
+**Repo/project bootstrap.** The initial prompt specified:
+- the full directory layout (`cmd/streamer`, `cmd/collector`, `cmd/api`,
+  `internal/mq`, `internal/telemetry`, `internal/store`,
+  `deployments/docker`, `deployments/helm`, `api/`);
+- the Makefile targets;
+- the functional requirements for each component: CSV schema inspection
+  via `head -n 5`, the custom-MQ constraints, and the streamer, collector
+  and API behaviour.
 
-**Unit tests.** Also written directly by Claude, package by package,
-immediately after each package's implementation, then run with
-`go test -race -cover` and fixed on failure. One real bug was caught this
-way: the first version of `partition.publish` used a plain 3-way
-`select { case ch<-msg: ...; case <-ctx.Done(): ...; case <-closed: ... }`,
-which let a publish that found room in the buffer race against (and
-sometimes win over) an already-closed broker, since Go picks
-pseudo-randomly among simultaneously-ready `select` cases - a close
-happening concurrently with a publish could silently "succeed" instead of
-returning `ErrClosed`. `go test -race` surfaced this as a flaky
-`TestCloseUnblocksPublishAndNext` failure (not every run - exactly the
-kind of bug that's easy to miss by inspection and that the test suite
-exists to catch). The fix was a non-blocking priority check of the
-`closed` channel before attempting the send; this is called out directly
-in `internal/mq/partition.go`'s comments. This is the one place a prompt
-("write the bounded-buffer publish/next logic") fell short of correct
-code on the first pass and needed a manual-style follow-up fix driven by
-test output, not a second guess.
+Claude inspected the CSV schema, read the assignment PDF, and then had to
+make and document architectural decisions the prompt left open. The most
+important: *how do three separate OS processes share one in-memory queue,
+and how does a horizontally scaled collector tier share one queryable
+store, when the layout has no `cmd/broker` and no external database?* The
+decisions reached were the broker as a collector role, and collectors
+forwarding to the API over HTTP rather than owning the store. They came
+from reasoning through the constraints, not from a single prompt and
+response, and were the highest-judgment part of the build.
 
-**Build/deployment env.** The Makefile, three Dockerfiles (multi-stage,
-`golang:1.23-alpine` build stage (since moved to `golang:1.27-alpine`: images are built with a supported, security-patched Go; `go.mod` keeps 1.23 as the minimum) → `distroless/static-debian12:nonroot`
-runtime), `docker-compose.yml`, and the Helm chart (broker/api Deployments,
-one range-generated single-replica Deployment per streamer/collector
-shard, `_helpers.tpl`, `values.yaml`, `NOTES.txt`) were all written
-directly by Claude, then validated (`helm lint`, `helm template`) rather
-than taken on faith - `helm lint --strict` passed with no errors and
-`helm template` was read back (including at `replicaCount=10` for both
-tiers) to confirm the generated manifests (image references, env vars,
-per-shard `--shard-index` values) looked correct before being treated as
-done. Actual `docker build`/cluster deployment was not run in this
-environment (no running Docker daemon available at the time), so the
-images themselves are unverified beyond manual review of the Dockerfiles -
-flagged here rather than glossed over. A later pass (Entry 3 in
-`PROMPTS_LOG.md`) added `internal/healthz` plus `readinessProbe`/
-`livenessProbe` wiring for the streamer/collector/broker in the chart,
-after confirming - by reading the existing repo, not by assumption - that
-the Dockerfiles, replica-count scaling, and most of the README content
-this round asked for already existed from Entries 1-2.
+**Code bootstrap.** Claude wrote all Go source directly from that
+architecture in one continuous pass: `internal/mq`, `internal/telemetry`,
+`internal/store`, `internal/apiserver` and the three `cmd/*` entrypoints.
+It then iterated on `go build ./...` and `go vet ./...` until clean.
 
-*(Update, Entries 6-9: a Docker daemon and a real Kubernetes cluster
-- `minikube` via Colima - did eventually become available in a later
-session, so `make docker-build` and a full live deployment, including
-scaling to 10/10 replicas and killing/replacing the broker pod, have
-since actually been run; see `docs/K8S_E2E_REPORT.md`,
-`docs/K8S_E2E_REPORT_2.md`, and `PROMPTS_LOG.md`.)*
+A follow-up pass (PROMPTS_LOG.md Entry 2):
+- replaced a hand-rolled OpenAPI generator with `swag` annotations;
+- added HTTP server timeouts and request logging;
+- renamed the module away from the IDE's "AwesomeProject" placeholder.
 
-**What wasn't AI-automated:** the actual choice of architecture for
-cross-process queue + store sharing (described above), the decision to
-keep the MQ dependency-free and build the RPC layer on `net/rpc` rather
-than hand-rolling a wire protocol, and verifying the full pipeline by
-actually running all four binaries locally and inspecting real output
-(`curl` responses, log lines, process exit) rather than only trusting
-`go build`/`go test` - all were deliberate engineering judgment calls
-applied on top of what a prompt alone would produce, not generated
-unsupervised and taken at face value.
+**Unit tests.** Also written by Claude, package by package, right after
+each implementation, then run with `go test -race -cover` and fixed on
+failure. One real bug was caught this way, and it is the clearest place a
+prompt fell short of correct code on the first pass:
+- **The bug.** The first `partition.publish` used a plain three-way
+  `select` over the send, `ctx.Done()` and `closed`.
+- **Why it was wrong.** Go picks pseudo-randomly among ready `select`
+  cases, so a publish racing a broker close could "succeed" instead of
+  returning `ErrClosed`.
+- **How it showed up.** `go test -race` surfaced it as a flaky
+  `TestCloseUnblocksPublishAndNext`.
+- **The fix.** Check `closed` before attempting the send. The queue has
+  since been rewritten around a mutex, and `publish` still checks `closed`
+  first, under the lock.
 
-**Telemetry query enhancements, storage hardening & fleet analytics**
-(Entry 4 in `PROMPTS_LOG.md`). A large follow-up pass added `metric_name`/
-`limit` filtering and `hostname`/`model_name` filtering to the existing
-endpoints, two new read endpoints (per-GPU `/summary`, fleet-wide
-`/fleet/summary`), bounded per-GPU retention with oldest-first eviction,
-idempotent duplicate-write handling, NaN/Inf rejection in
-`store.ParseEntry`, an `http.MaxBytesReader` cap on the ingest endpoint,
-and the accompanying unit/integration tests, `swag`/Helm/live-smoke
-verification. As with earlier entries, Claude read the current state of
-every file it was about to touch before changing it (not assumed from the
-spec files or from memory of having written it originally), which is what
-caught that `store.Reader`'s method signatures needed to change
-(`ListGPUs`/`Query` gained filter structs) rather than growing a second,
-parallel set of filtered methods alongside the originals - a cleaner
-result than the prompt's phrasing ("add optional query parameters")
-would have produced on its own if applied as a literal diff. Docker
-images could not be rebuilt/verified in this pass either (still no
-running Docker daemon in this environment); `helm lint --strict` and
-`helm template --set streamer.replicaCount=10 --set
-collector.replicaCount=10` stood in for it, as in every prior entry, and
-the live smoke test (see "Sample user workflow" above) exercised every
-new endpoint, the `400`-on-invalid-`limit` path, and the `413`-on-oversized-
-ingest path against the real binaries, not just `go test`.
+**Build/deployment environment.** Claude wrote the Makefile, three
+multi-stage Dockerfiles (distroless runtime), `docker-compose.yml` and the
+Helm chart directly, then checked them rather than taking them on faith.
+`helm lint --strict` passed, and `helm template` output was read back at
+`replicaCount=10` for both tiers.
+
+No Docker daemon was available at first, so the images went unverified
+beyond review, and that was flagged at the time. Later sessions had Docker
+and minikube (via Colima). From then on, every change was deployed and
+tested live, including scaling to 10/10 and killing the broker
+(docs/K8S_E2E_REPORT.md, docs/K8S_E2E_REPORT_2.md).
+
+**What wasn't AI-automated:**
+- the architecture for sharing the queue and the store across processes;
+- keeping the MQ dependency-free on `net/rpc` rather than a hand-rolled
+  wire protocol;
+- verifying the pipeline by running the real binaries and checking real
+  output (`curl` responses, log lines, process exits), not only
+  `go build`/`go test`.
+
+These were deliberate engineering judgment calls on top of what a prompt
+alone would produce.
+
+### Where AI output fell short and needed fixes
+
+Each item was found by testing, not by inspection. Items from Entries 1–12
+are recorded in PROMPTS_LOG.md; the rest come from the later passes:
+
+- **Queue closing.**
+  - *Problem:* the `select` race on publish versus broker close, above.
+  - *Fix:* check `closed` before sending.
+- **Broker reconnects (Entry 7).**
+  - *Problem:* streamers and collectors busy-looped forever after the
+    broker restarted, and never recovered without a manual restart.
+  - *Fix:* detect the lost connection, reconnect with backoff, and report
+    not-ready meanwhile. Verified by killing a broker mid-stream.
+- **Liveness probes (Entries 8 and 10).**
+  - *Problem:* the first liveness probe watched readiness, so it would
+    have killed pods that were correctly reconnecting.
+  - *Fix:* liveness was first removed, then rebuilt on a separate progress
+    heartbeat (`/livez`).
+- **Malformed rows.**
+  - *Problem:* nacking them caused a redelivery livelock.
+  - *Fix:* ack and count them instead.
+- **Nack retries.**
+  - *Problem:* a collector re-fetched with no backoff while the API was
+    down, about 57k attempts in 10 s (docs/TEST_REPORT.md).
+  - *Fix:* exponential backoff.
+- **Graceful shutdown.** The full list of seven findings is in
+  docs/DESIGN_ANALYSIS.md section 2. The main ones:
+  - `cmd/api` exited before the WAL closed;
+  - a cancelled fetch could lose a dequeued message;
+  - the broker dropped its buffers on restart;
+  - a replacement api pod could compact the WAL while the old one was
+    still writing (fixed with a `flock`).
+- **Lost batches on a crash.**
+  - *Problem:* a collector that crashed mid-batch lost that batch.
+  - *Fix:* in-flight tracking with a visibility timeout and redelivery.
+- **Upgrades.**
+  - *Problem:* `--reuse-values` broke upgrades from older charts.
+  - *Fix:* the docs now use `--reset-then-reuse-values`.
+- **Live HA testing found bugs the unit tests didn't:**
+  - *Rollouts that never finished.* HA standbys were never Ready, so a
+    rolling update could not complete. Fixed by routing through a
+    leader-managed EndpointSlice.
+  - *A rejected EndpointSlice.* Its label value was invalid (`422` from a
+    real API server); the test fake now validates label values.
+  - *Leadership regained with empty state.* A restarted leader reclaimed
+    its own lease, because a StatefulSet pod keeps its name. Fixed with
+    per-process identities and up-to-date-only takeover.
+  - *TLS races.* Shared `tls.Config`s were mutated by the HTTP/2 setup.
+    Fixed by cloning them.
+- **Test-harness race.** The e2e script waited on a pod list that an
+  upgrade was replacing. It now waits on rollouts.
+
+### How the design evolved
+
+The current design was reached in passes:
+
+1. **Core pipeline (Entries 1–3).** Static shards, a channel-based queue,
+   an in-memory store, the Dockerfiles, the Helm chart and `/healthz`.
+2. **Query features and storage hardening (Entry 4).**
+   - `metric_name`, `limit`, `hostname` and `model_name` filters;
+   - the `/summary` and `/fleet/summary` endpoints;
+   - bounded retention, idempotent writes, and NaN/Inf rejection;
+   - an ingest size cap.
+3. **Reconnects and live Kubernetes verification (Entries 5–9).**
+4. **Production hardening and boundary audits (Entries 10–12).**
+   - a WAL with compaction, and `/livez`;
+   - structured logging and `/stats`;
+   - resource limits, PDBs, config checksums, and API-key auth.
+5. **Observability, shutdown, security and scale.**
+   - log levels and Prometheus metrics;
+   - the graceful-shutdown fixes;
+   - restricted pods, OIDC, NetworkPolicies, Envoy and blue/green;
+   - batch RPCs (6.3k → 650k msgs/s) and the gRPC analysis.
+6. **Production readiness.**
+   - redelivery and consumer groups;
+   - broker and api HA with replication;
+   - internal mTLS and Prometheus metrics with alerts;
+   - the dcgm-exporter source and the production overlay;
+   - CI with kind end-to-end tests.
+
+Point-in-time verification reports from along the way are in `docs/`
+(`TEST_REPORT.md`, `K8S_E2E_REPORT*.md`, `FRESH_CHECKOUT_REPORT.md`). Their
+numbers are for the commit each one names.
