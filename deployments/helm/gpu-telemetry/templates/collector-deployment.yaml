@@ -1,9 +1,11 @@
-# Renders one single-replica Deployment per shard (collector.replicaCount,
-# 1-10) for the same reason as streamer-deployment.yaml: each shard needs a
-# distinct, stable --shard-index baked into its args so internal/mq.
-# AssignPartitions gives it a disjoint slice of the broker topic's
-# partitions, with the index known at render time rather than derived from
-# a StatefulSet pod ordinal at runtime.
+{{/*
+Renders one single-replica Deployment per shard (collector.replicaCount,
+1-10) for the same reason as streamer-deployment.yaml: each shard needs a
+distinct, stable --shard-index baked into its args so internal/mq.
+AssignPartitions gives it a disjoint slice of the broker topic's
+partitions, with the index known at render time rather than derived from
+a StatefulSet pod ordinal at runtime.
+*/}}
 {{- $fullname := include "gpu-telemetry.fullname" . }}
 {{- $cfgName := printf "%s-config" $fullname }}
 {{- $brokerSvc := printf "%s-broker" $fullname }}

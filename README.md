@@ -621,13 +621,16 @@ first use - no manual tool installation step is required.
 
 ## Installation workflow (Kubernetes / Helm)
 
+Assumes a cluster already exists and `kubectl`/`helm` point at it (e.g.
+`minikube start` or `kind create cluster` first, if you don't have one yet).
+
 ```sh
-make docker-build
-# Local minikube/kind: load the images into the cluster's own runtime
-# (e.g. `eval $(minikube docker-env) && make docker-build`, or
-# `kind load docker-image ...`) - no registry needed, see "Architecture &
-# design considerations" > "Pushing images to a registry / Artifactory"
-# for the remote-cluster path instead.
+# Local minikube/kind: load the images into the cluster's own runtime -
+# no registry needed. For a remote cluster instead, see "Architecture &
+# design considerations" > "Pushing images to a registry / Artifactory".
+eval $(minikube docker-env) && make docker-build
+# kind instead: make docker-build && kind load docker-image \
+#   gpu-telemetry-streamer:latest gpu-telemetry-collector:latest gpu-telemetry-api:latest
 
 helm install gpu-telemetry deployments/helm/gpu-telemetry \
   --set streamer.replicaCount=3 \

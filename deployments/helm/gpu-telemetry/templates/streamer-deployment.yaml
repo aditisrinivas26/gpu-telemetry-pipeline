@@ -1,11 +1,13 @@
-# Renders one single-replica Deployment per shard (streamer.replicaCount,
-# 1-10) instead of one Deployment scaled to N replicas, because each shard
-# needs a distinct, stable --shard-index baked into its args: internal/
-# telemetry.Shard hashes each row's Hostname to decide which shard streams
-# it, so every shard must know its own index deterministically. Baking the
-# index in at `helm template`/`helm install` time (rather than deriving it
-# at runtime from a StatefulSet pod ordinal) means this chart has no
-# dependency on any particular Kubernetes version's downward-API surface.
+{{/*
+Renders one single-replica Deployment per shard (streamer.replicaCount,
+1-10) instead of one Deployment scaled to N replicas, because each shard
+needs a distinct, stable --shard-index baked into its args: internal/
+telemetry.Shard hashes each row's Hostname to decide which shard streams
+it, so every shard must know its own index deterministically. Baking the
+index in at `helm template`/`helm install` time (rather than deriving it
+at runtime from a StatefulSet pod ordinal) means this chart has no
+dependency on any particular Kubernetes version's downward-API surface.
+*/}}
 {{- $fullname := include "gpu-telemetry.fullname" . }}
 {{- $cfgName := printf "%s-config" $fullname }}
 {{- $brokerSvc := printf "%s-broker" $fullname }}

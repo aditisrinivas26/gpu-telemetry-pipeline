@@ -9,7 +9,7 @@
 # including metadata, and 1MiB is the conventional soft limit) - baking the
 # CSV into the streamer image (see deployments/docker/Dockerfile.streamer)
 # avoids that risk entirely. See README "Known limitations".
-{{- include "gpu-telemetry.validate" . -}}
+{{- include "gpu-telemetry.validate" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

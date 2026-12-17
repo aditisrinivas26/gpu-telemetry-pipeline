@@ -1414,6 +1414,120 @@ this entry.
 
 ---
 
+## Entry 12 - fresh-checkout verification found the Helm install (and Docker Compose) genuinely broken; both fixed
+
+**Date:** 2026-12-17
+**Scope:** A `git clone` into a brand-new temporary directory, with every
+README-documented command executed literally, found that `helm install`
+failed on every attempt against the commit this repo was previously
+considered submission-ready at (`ed3c2c3`) - despite that exact chart
+passing `helm lint --strict`, `helm template`, and multiple prior live
+`helm install` verifications in Entries 6-11. This entry documents how a
+real, 100%-reproducible bug survived all of that, finds and fixes it (plus
+a second, unrelated bug in `docker-compose.yml` found during re-
+verification), and re-verifies the whole README end to end afterward.
+
+### Prompt (verbatim)
+> I want you to do a fresh checkout https://github.com/aditisrinivas26/gpu-telemetry-pipeline.git in a different temporary folder. Follow readme instructions and do testing to verify everything is working and readme has no gaps. It has to work end to end in a kubernetes cluster. Give me a report in a separate doc.
+
+Followed by, after the first report was delivered:
+
+> Yes apply the fix. Verify again that there are no gaps. It is a public repository and just following README should be enough for the reviewer
+
+### What the prompt alone produced
+
+Nothing was auto-generated here - this was a pure verification exercise.
+Every command was executed for real (not inferred from reading the code):
+`go mod tidy`, `make build`, `make test`, `make openapi`,
+`make docker-build`, `helm install`/`helm upgrade`/`helm uninstall` on a
+live minikube cluster, `kubectl port-forward` + `curl` against every
+documented endpoint, the local four-binary workflow, and
+`docker compose up --build`.
+
+### Where it fell short / required manual intervention
+
+- **The Helm chart could not be installed at all**, on the very commit
+  this project's own PROMPTS_LOG/README had called production-ready and
+  submission-ready. `helm install` failed with `error validating data:
+  apiVersion not set`, reproducibly, at any `replicaCount`, on a freshly
+  cleaned minikube with no stale state. Root-caused to two separate bugs,
+  both invisible to every check this project had relied on so far
+  (`helm lint --strict`, plain `helm template`) because those only check
+  template syntax/YAML well-formedness, never validate rendered objects
+  against the Kubernetes API schema:
+  - `templates/configmap.yaml`: `{{- include "gpu-telemetry.validate" . -}}`'s
+    trailing `-}}` trim ate the newline before `apiVersion: v1`, gluing it
+    onto the end of the preceding comment line - the rendered ConfigMap had
+    no visible `apiVersion` key at all. This file always renders
+    unconditionally, so this alone broke every install on its own.
+  - `templates/collector-deployment.yaml` and `streamer-deployment.yaml`:
+    a multi-line plain `#` comment sat directly before
+    `{{- range $i := until (...) }}`, whose loop body opens with its own
+    `---`. Helm's own file-boundary `---` plus that comment plus the
+    loop's first `---` formed an orphaned, comment-only YAML "document"
+    with no `apiVersion`, once per file.
+  - Both fixes are one line each (drop the `-}}` to `}}`; convert the
+    plain `#` header to a `{{/* ... */}}` Helm-template comment, which
+    never emits to output) and were verified in a disposable copy before
+    being applied for real: `helm template` re-checked for any
+    `apiVersion`-less document at `replicaCount` 1/3/10,
+    `api.auth.enabled=true`, and `api.persistence.enabled=false`
+    (individually and combined) - zero bad documents in every
+    combination, then grepped exhaustively across every other template
+    for the same two patterns (none found) before considering the fix
+    complete.
+  - This directly contradicts Entries 6-11's own "live verified on
+    minikube" claims for what looks like the same chart content. The
+    honest answer is that this wasn't re-investigated to find an exact
+    prior-passing commit; what's certain, confirmed by direct
+    reproduction, is that the bug is real and was present in exactly what
+    was pushed and called ready. Logged here plainly rather than glossed
+    over - the standing project discipline is to report what's actually
+    true now, not to protect an earlier entry's claim.
+  - **Live re-verification after the fix** (not just `go test`/`helm
+    template`): `helm install` → 8/8 pods `Running`, 0 restarts, PVC
+    bound; full query path via `kubectl port-forward` + curl
+    (`/healthz`, `/livez`, `/api/v1/gpus`, `/fleet/summary`,
+    `limit=0` → `400`); `helm upgrade` to `replicaCount=10` for both
+    tiers → 22/22 pods `Running`; the render-time validation guards
+    (`streamer.replicaCount=11`, `api.replicaCount=2`) still correctly
+    `fail` the render post-fix; the toughest combined variant
+    (`replicaCount=10/10`, `api.auth.enabled=true`,
+    `api.persistence.enabled=false`) installed cleanly to 22/22 running,
+    with `401`/`200` auth enforcement confirmed by curl against a real
+    generated API key read back out of the cluster's Secret; clean
+    `helm uninstall` + PVC-survives-uninstall behavior reconfirmed; empty
+    cluster confirmed (`No resources found`) after every teardown.
+- **A second, independent bug surfaced only because this pass re-ran
+  every documented workflow, not just the one that had just failed:**
+  `docker compose -f deployments/docker/docker-compose.yml up --build`
+  started all 6 containers, but both `streamer-0` and `streamer-1` exited
+  immediately (`exit code 1`, "load csv failed...no such file or
+  directory"). `Dockerfile.streamer` bakes the CSVs in at `/data` and its
+  default `CMD` points `--csv` there, but `docker-compose.yml`'s
+  `command:` override for both streamer services replaces that `CMD`
+  entirely without re-supplying `--csv`, so the binary fell back to its
+  flag's own relative-path default, which doesn't exist inside the
+  container. Fixed by adding the correct `--csv=/data/...` argument to
+  both services' `command:` lists; re-verified live - all 6 containers
+  `Up`, `GET /api/v1/gpus` returned 152 GPUs.
+- **The README itself had a real ordering gap**, separate from the code
+  bugs: the "Installation workflow (Kubernetes / Helm)" section's code
+  block opened with a literal `make docker-build` (building into whatever
+  Docker daemon happens to be active - the host's, by default), followed
+  only by a `#`-comment recommending `eval $(minikube docker-env) &&
+  make docker-build` instead for local clusters. A reader pasting the
+  block top-to-bottom, as written, builds into the wrong daemon; the
+  comment documents the right answer but isn't the literal next
+  executable line. Fixed by making that the block's actual first line,
+  and added a one-line prerequisite note that a cluster must already
+  exist before this section's commands.
+- Findings and the full fix/re-verification trail are written up in
+  `docs/FRESH_CHECKOUT_REPORT.md`, following this project's standing
+  `docs/*.md` report convention.
+
+---
+
 ## Template for future entries
 
 ```
