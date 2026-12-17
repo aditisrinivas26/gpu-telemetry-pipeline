@@ -107,7 +107,9 @@ jobs:
           make docker-build DOCKER_BUILD_FLAGS=--provenance=false
           v=$(cat VERSION)
           kind load docker-image --name e2e gpu-telemetry-streamer:$v gpu-telemetry-collector:$v gpu-telemetry-api:$v
-          docker pull curlimages/curl:8.11.1 && kind load docker-image --name e2e curlimages/curl:8.11.1
+          # (The probe pods' public curlimages/curl image is pulled by the nodes
+          # themselves: kind load of a multi-arch image fails, since only the
+          # runner's platform is present locally.)
       - name: e2e ${{ matrix.scenario }}
         run: |
           if [ "${{ matrix.scenario }}" = soak ]; then scripts/e2e-k8s.sh soak 10; else scripts/e2e-k8s.sh ${{ matrix.scenario }}; fi
