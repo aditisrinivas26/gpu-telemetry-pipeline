@@ -377,7 +377,8 @@ See [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md) sections 3–4 and
   `/stats`.
 - **Alerts.** The chart can install a PrometheusRule
   (`metrics.prometheusRule.enabled`): no broker leader, no in-sync standby,
-  queue backlog, sustained redeliveries, lost entries, and API errors.
+  queue backlog, sustained redeliveries, unconfirmed collector batches, and
+  API errors.
 
 The full metric list is in [docs/PRODUCTION.md](docs/PRODUCTION.md)
 "Observability".
@@ -468,7 +469,7 @@ make helm-check      # helm lint + 514 chart option combinations (needs a cluste
 `make openapi` installs a pinned `swag` into `$GOPATH/bin` on first use, so
 there is no manual tool step.
 
-`make test` runs 215 top-level tests with the race detector. Coverage
+`make test` runs 216 top-level tests with the race detector. Coverage
 (`internal/healthz` varies by about ±1% between runs because some paths are
 timing-dependent):
 
@@ -875,6 +876,13 @@ are recorded in PROMPTS_LOG.md; the rest come from the later passes:
     Fixed by cloning them.
 - **Test-harness race.** The e2e script waited on a pod list that an
   upgrade was replacing. It now waits on rollouts.
+- **A misleading loss counter.**
+  - *Problem:* a collector that could neither store nor hand back a batch
+    counted it as `lost`, logged an ERROR and fired a critical alert. That
+    was correct before redelivery existed; afterwards the broker still held
+    the batch and redelivered it.
+  - *Fix:* it is now `unconfirmed`, a WARN and a warning-level alert. A test
+    proves the batch is redelivered.
 
 ### How the design evolved
 

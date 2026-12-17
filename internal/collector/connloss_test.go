@@ -69,9 +69,9 @@ func fastRetries(t *testing.T) {
 }
 
 // TestBatchSurvivesConnectionLossWhenStoreRecovers: the store write fails
-// and, at that moment, the broker connection dies, so the Nack can't
-// requeue the batch. The collector holds the only copy; it must retry the
-// write itself (previously: the batch was silently dropped).
+// and, at that moment, the broker dies, so the Nack can't requeue the
+// batch. A crashed non-HA broker has lost its copy, so the collector must
+// retry the write itself (previously: the batch was silently dropped).
 func TestBatchSurvivesConnectionLossWhenStoreRecovers(t *testing.T) {
 	fastRetries(t)
 	c, msgs, kill := fetchedBatch(t, 5)
@@ -80,15 +80,15 @@ func TestBatchSurvivesConnectionLossWhenStoreRecovers(t *testing.T) {
 	if ok := pc.process(msgs); !ok {
 		t.Fatal("process reported failure although the local retry succeeded")
 	}
-	if w.stored.Load() != 5 || pc.Stats.Processed.Load() != 5 || pc.Stats.Lost.Load() != 0 {
-		t.Fatalf("stored=%d processed=%d lost=%d", w.stored.Load(), pc.Stats.Processed.Load(), pc.Stats.Lost.Load())
+	if w.stored.Load() != 5 || pc.Stats.Processed.Load() != 5 || pc.Stats.Unconfirmed.Load() != 0 {
+		t.Fatalf("stored=%d processed=%d unconfirmed=%d", w.stored.Load(), pc.Stats.Processed.Load(), pc.Stats.Unconfirmed.Load())
 	}
 }
 
-// TestBatchLossIsCountedWhenEverythingFails: store down for longer than the
-// retry budget and the broker gone - the loss is bounded in time, counted
-// in Stats.Lost, and reported (never silent).
-func TestBatchLossIsCountedWhenEverythingFails(t *testing.T) {
+// TestUnstorableBatchIsCountedWhenEverythingFails: store down for longer
+// than the retry budget and the broker gone - the attempt is bounded in
+// time, counted in Stats.Unconfirmed, and reported (never silent).
+func TestUnstorableBatchIsCountedWhenEverythingFails(t *testing.T) {
 	fastRetries(t)
 	c, msgs, kill := fetchedBatch(t, 4)
 	w := &flakyWriter{failFirst: 1 << 30, onFail: kill}
@@ -97,8 +97,8 @@ func TestBatchLossIsCountedWhenEverythingFails(t *testing.T) {
 	if ok := pc.process(msgs); ok {
 		t.Fatal("process reported success")
 	}
-	if pc.Stats.Lost.Load() != 4 || w.calls != int32(1+LocalWriteRetries) {
-		t.Fatalf("lost=%d write attempts=%d", pc.Stats.Lost.Load(), w.calls)
+	if pc.Stats.Unconfirmed.Load() != 4 || w.calls != int32(1+LocalWriteRetries) {
+		t.Fatalf("unconfirmed=%d write attempts=%d", pc.Stats.Unconfirmed.Load(), w.calls)
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatal("retry budget not bounded")
@@ -114,11 +114,72 @@ func TestBrokerKeepsBatchWhenNackSucceeds(t *testing.T) {
 	w := &flakyWriter{failFirst: 1 << 30}
 	pc := newTestPartitionConsumer(c, w)
 	_ = pc.process(msgs)
-	if w.calls != 1 || pc.Stats.Lost.Load() != 0 {
-		t.Fatalf("write attempts=%d lost=%d (want 1, 0: the broker owns the retry)", w.calls, pc.Stats.Lost.Load())
+	if w.calls != 1 || pc.Stats.Unconfirmed.Load() != 0 {
+		t.Fatalf("write attempts=%d unconfirmed=%d (want 1, 0: the broker owns the retry)", w.calls, pc.Stats.Unconfirmed.Load())
 	}
 	again, err := c.NextBatch(context.Background(), 10)
 	if err != nil || len(again) != 3 {
 		t.Fatalf("batch not redelivered by the broker: %d, %v", len(again), err)
+	}
+}
+
+// TestUnconfirmedBatchIsRedeliveredWhileTheBrokerLives is why "unconfirmed"
+// is not "lost": only this collector's connection dies (the broker keeps
+// running), and the store stays down through every local retry. The broker
+// still holds the batch in flight, so after the visibility timeout a new
+// consumer receives exactly the same messages.
+func TestUnconfirmedBatchIsRedeliveredWhileTheBrokerLives(t *testing.T) {
+	fastRetries(t)
+	broker := mq.NewBroker(mq.WithVisibilityTimeout(100 * time.Millisecond))
+	topic, _ := broker.CreateTopic("t", 1, 64)
+	server, err := mq.Listen("127.0.0.1:0", broker, 1, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close(); _ = broker.Close() })
+	data, _ := validRow("gpu-conn").Encode()
+	for i := 0; i < 4; i++ {
+		_, _ = topic.Publish(context.Background(), "k", data)
+	}
+
+	first, err := mq.Dial(server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := first.NewConsumer("t", 0, "c1")
+	msgs, err := c.NextBatch(context.Background(), 4)
+	if err != nil || len(msgs) != 4 {
+		t.Fatalf("fetch: %d, %v", len(msgs), err)
+	}
+	w := &flakyWriter{failFirst: 1 << 30, onFail: func() { _ = first.Close() }}
+	pc := newTestPartitionConsumer(c, w)
+	if ok := pc.process(msgs); ok {
+		t.Fatal("process reported success")
+	}
+	if pc.Stats.Unconfirmed.Load() != 4 {
+		t.Fatalf("unconfirmed=%d, want 4", pc.Stats.Unconfirmed.Load())
+	}
+
+	second, err := mq.Dial(server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var got []uint64
+	for len(got) < 4 {
+		again, err := second.NewConsumer("t", 0, "c2").NextBatch(ctx, 10)
+		if err != nil {
+			t.Fatalf("redelivery: got offsets %v, then %v", got, err)
+		}
+		for _, m := range again {
+			got = append(got, m.Offset)
+		}
+	}
+	for i, m := range msgs {
+		if got[i] != m.Offset {
+			t.Fatalf("redelivered offsets %v, want those of the unconfirmed batch", got)
+		}
 	}
 }

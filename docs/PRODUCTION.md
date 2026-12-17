@@ -69,7 +69,7 @@ Every component serves Prometheus metrics; `metrics.podAnnotations` adds `promet
 | `gpu_telemetry_mq_buffered_messages`, `_inflight_messages`, `_capacity_messages` | queue depth per partition (autoscaling and backlog alerts) |
 | `gpu_telemetry_mq_{published,delivered,acked,nacked,redelivered}_total` | queue traffic |
 | `gpu_telemetry_broker_leader`, `_in_sync_standbys`, `_standby_synced`, `_pending_messages` | broker HA state |
-| `gpu_telemetry_collector_{processed,malformed,write_errors,lost,batches}_total`, `_assigned_partitions` | collectors |
+| `gpu_telemetry_collector_{processed,malformed,write_errors,unconfirmed,batches}_total`, `_assigned_partitions` | collectors |
 | `gpu_telemetry_streamer_{published,publish_failures}_total`, `_scrapes_total{result}`, `_scrape_seconds` | streamers |
 | `gpu_telemetry_api_http_requests_total{route,code}`, `_http_request_duration_seconds{route}` | api traffic and latency |
 | `gpu_telemetry_api_{gpus,retained_entries,leader,in_sync_standbys}` | api store and HA state |
@@ -79,7 +79,7 @@ Every component serves Prometheus metrics; `metrics.podAnnotations` adds `promet
 - no in-sync standby (broker or api);
 - queue backlog over 80%;
 - sustained redeliveries;
-- lost entries;
+- unconfirmed collector batches;
 - api write errors and unavailability.
 
 Logs are JSON. INFO carries lifecycle events and 30 s progress summaries; DEBUG carries per-message detail. Every api response carries an `X-Request-ID`, which also appears in Envoy's access log.
@@ -110,5 +110,5 @@ There is no backup of in-flight queue state beyond the standby broker. It is tra
 | BrokerStandbyNotInSync | standby logs (`replication follower lagging`) | Standby pod crashlooping or starved. Fix it; it re-snapshots on its own. |
 | QueueBacklog | `/stats` on the broker leader, collector `write_errors` | Collectors too few (scale) or the api slow/failing (check api logs and `write_errors`). |
 | Redeliveries | collector restarts, batch latency | Collectors crashing or exceeding `visibilityTimeout`. Raise it, or lower `collector.batchSize`. |
-| CollectorLostEntries | collector ERROR logs `batch lost`; broker `redelivered_total` | The api *and* the broker were unreachable from a collector for the whole local-retry budget. Investigate the network. The broker still redelivers the batch after the visibility timeout unless it crashed too, so this counts *possible* loss: compare with the store's counts before assuming data is gone. |
+| CollectorUnconfirmedEntries | collector WARN logs `batch unconfirmed`; broker `redelivered_total` | The api *and* the broker were unreachable from a collector for the whole local-retry budget. Investigate the network. The broker redelivers the batch after the visibility timeout, so nothing is lost unless the broker crashed too (a single non-HA broker); then check for a broker restart at the same time. |
 | api standby not ready | `kubectl logs …api-N` (`replication snapshot complete`?) | Still copying the retained window from the leader. Large windows take longer; the startupProbe allows 10 min. |

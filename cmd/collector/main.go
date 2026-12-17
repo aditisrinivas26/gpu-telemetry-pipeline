@@ -432,7 +432,7 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 		{"gpu_telemetry_collector_processed_total", "Entries stored.", stats.Processed.Load},
 		{"gpu_telemetry_collector_malformed_total", "Messages dropped as malformed.", stats.Malformed.Load},
 		{"gpu_telemetry_collector_write_errors_total", "Entries whose store write failed (retried).", stats.WriteErrors.Load},
-		{"gpu_telemetry_collector_lost_total", "Entries lost after store and broker both failed.", stats.Lost.Load},
+		{"gpu_telemetry_collector_unconfirmed_total", "Entries whose store write and nack both failed, left to broker redelivery; lost only if the broker lost them too.", stats.Unconfirmed.Load},
 		{"gpu_telemetry_collector_batches_total", "Batches processed.", stats.Batches.Load},
 	} {
 		v := c.v
@@ -447,7 +447,7 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 		rate := logging.Rate(p-lastProcessed, elapsed)
 		lastProcessed = p
 		return []any{"processed", p, "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(),
-			"lost", stats.Lost.Load(), "batches", stats.Batches.Load(), "rate_per_s", rate}
+			"unconfirmed", stats.Unconfirmed.Load(), "batches", stats.Batches.Load(), "rate_per_s", rate}
 	})
 	defer progress.Stop()
 
@@ -493,7 +493,7 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 		health.SetReady(false)
 	}
 	health.SetReady(false)
-	log.Info("shutting down", "processed", stats.Processed.Load(), "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(), "lost", stats.Lost.Load())
+	log.Info("shutting down", "processed", stats.Processed.Load(), "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(), "unconfirmed", stats.Unconfirmed.Load())
 }
 
 // runStatic consumes the partitions mq.AssignPartitions gives this shard

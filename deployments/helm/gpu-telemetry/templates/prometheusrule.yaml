@@ -41,11 +41,11 @@ spec:
           labels: {severity: warning}
           annotations:
             summary: Messages are being redelivered after visibility timeouts - collectors crashing or too slow.
-        - alert: GPUTelemetryCollectorLostEntries
-          expr: sum(increase(gpu_telemetry_collector_lost_total{namespace="{{ $ns }}"}[15m])) > 0
-          labels: {severity: critical}
+        - alert: GPUTelemetryCollectorUnconfirmedEntries
+          expr: sum(increase(gpu_telemetry_collector_unconfirmed_total{namespace="{{ $ns }}"}[15m])) > 0
+          labels: {severity: warning}
           annotations:
-            summary: Collectors dropped entries after both the api write and the broker requeue failed.
+            summary: Collectors could neither store nor hand back a batch (api and broker both unreachable). The broker redelivers it after the visibility timeout; it is lost only if the broker crashed too.
         - alert: GPUTelemetryAPIWriteErrors
           expr: sum(rate(gpu_telemetry_collector_write_errors_total{namespace="{{ $ns }}"}[5m])) > 0
           for: 10m

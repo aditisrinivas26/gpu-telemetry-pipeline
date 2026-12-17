@@ -22,10 +22,14 @@ import (
 // goroutines and read by the progress logger.
 type Counters struct {
 	Processed, Malformed, WriteErrors, Batches atomic.Int64
-	// Lost counts valid entries dropped because the store write failed AND
-	// the broker could not take them back (Nack failed, e.g. the broker
-	// connection died mid-batch) AND local write retries were exhausted.
-	Lost atomic.Int64
+	// Unconfirmed counts valid entries this collector could not store and
+	// could not hand back: the store write failed, the Nack failed (the
+	// broker connection died mid-batch), and the local write retries ran
+	// out. They are not necessarily lost. The broker still holds them in
+	// flight and redelivers them after its visibility timeout (or at once,
+	// to the next owner, in a consumer group). They are lost only if the
+	// broker lost them too: a crash of a non-HA broker.
+	Unconfirmed atomic.Int64
 }
 
 // ClampBatchSize bounds --batch-size to [1, store.MaxIngestBatch]: the API
@@ -167,17 +171,20 @@ func (pc *PartitionConsumer) process(msgs []*mq.Message) bool {
 			pc.Stats.WriteErrors.Add(int64(len(entries)))
 			pc.Log.Warn("store write failed; nacking batch for redelivery", "entries", len(entries), "first_offset", valid[0].Offset, "err", putErr)
 			if err := pc.Consumer.NackBatch(ackCtx, valid, putErr); err != nil {
-				// The broker can't requeue them (typically: the connection
-				// died mid-batch), and these messages were already dequeued
-				// - this process now holds the only copy. Retry the write
-				// locally instead of silently dropping them.
+				// The Nack didn't reach the broker (typically: the connection
+				// died mid-batch). The broker still holds the batch in flight
+				// and will redeliver it after its visibility timeout - unless
+				// it crashed, and a non-HA broker's crash loses it. Retry the
+				// write locally, which covers that case and otherwise only
+				// risks a duplicate the store dedupes.
 				pc.Log.Warn("nack failed; retrying the store write locally", "entries", len(entries), "err", err)
 				if pc.retryWrite(entries) {
 					ok = true
 					pc.Stats.Processed.Add(int64(len(entries)))
 				} else {
-					pc.Stats.Lost.Add(int64(len(entries)))
-					pc.Log.Error("batch lost: store write and broker requeue both failed", "entries", len(entries), "first_offset", valid[0].Offset)
+					pc.Stats.Unconfirmed.Add(int64(len(entries)))
+					pc.Log.Warn("batch unconfirmed: store write and nack both failed; leaving it to broker redelivery",
+						"entries", len(entries), "first_offset", valid[0].Offset)
 				}
 			}
 		} else {
@@ -212,8 +219,8 @@ var ErrRevoked = errors.New("collector: partition reassigned")
 var LocalWriteRetries = 3
 
 // retryWrite retries a store write with backoff, independent of the run
-// context: it is only called for a batch this process holds the only copy
-// of, so it is worth finishing even during shutdown.
+// context: it is only called for a batch the broker may no longer hold (if
+// it crashed), so it is worth finishing even during shutdown.
 func (pc *PartitionConsumer) retryWrite(entries []store.Entry) bool {
 	backoff := WriteBackoffMin
 	for i := 0; i < LocalWriteRetries; i++ {
