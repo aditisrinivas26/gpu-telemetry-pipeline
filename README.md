@@ -390,8 +390,10 @@ everywhere, not the same one twice.
   slice - fine at this project's data volumes; a production rewrite would
   reach for a structure with `O(log n)` insertion too, e.g. a skip list or
   a real time-series store, if profiling ever showed it mattered).
-- **Backpressure.** Every partition is a fixed-capacity buffered channel;
-  `Publish` blocks once it's full instead of growing memory without bound.
+- **Backpressure.** Every partition is a fixed-capacity queue (a ready
+  slice bounded by `pipeline.bufferSize`, plus the in-flight messages
+  awaiting ack); `Publish` blocks once it's full instead of growing memory
+  without bound.
   This means a slow collector tier directly slows down streamers (by
   design - better to have producers wait than for the broker process to
   run out of memory), and it's why the broker's partition count and buffer

@@ -63,8 +63,13 @@ scrape_sum() { # component port metric [https]
 }
 
 wait_ready() {
-  kubectl -n "$NS" wait --for=condition=Ready pods -l "app.kubernetes.io/instance=$REL" --timeout="${1:-300s}" >/dev/null \
-    || fail "pods not ready"
+  # Wait on the workloads' rollouts, not on a pod list: after an upgrade
+  # the old ReplicaSet's pods are still terminating, and `kubectl wait pods`
+  # fails with NotFound when one of the pods it listed disappears.
+  local w
+  for w in $(kubectl -n "$NS" get deploy,statefulset,daemonset -l "app.kubernetes.io/instance=$REL" -o name); do
+    kubectl -n "$NS" rollout status "$w" --timeout="${1:-300s}" >/dev/null || fail "$w not ready"
+  done
 }
 
 api_get() { # path -> body, via a port-forward to the api Service
