@@ -1,6 +1,7 @@
 {{- if and (not .Values.blueGreen.routerOnly) (or .Values.broker.ha.enabled .Values.api.ha.enabled) }}
 # HA leader election: broker and api pods read and update their Lease
-# (coordination.k8s.io) - nothing else.
+# (coordination.k8s.io); the broker leader also maintains its Service's
+# EndpointSlice (discovery.k8s.io) - nothing else.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -18,6 +19,11 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]
+  {{- if .Values.broker.ha.enabled }}
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, create, update]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

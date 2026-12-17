@@ -25,7 +25,7 @@ Prerequisites:
 | Component | Production shape | Failure behaviour |
 |---|---|---|
 | streamer | DaemonSet on GPU nodes scraping dcgm-exporter (`streamer.source: dcgm`) | Stateless. A missed scrape is superseded by the next one; a lost broker connection reconnects. |
-| broker | 2 pods, leader + standby, via a Kubernetes Lease | The leader replicates every publish to the standby *before* acknowledging it. If the leader dies, the standby takes over within the lease duration (≤ 15 s; immediate on a graceful restart) with every unacknowledged message. Clients reconnect on their own. |
+| broker | 2 pods, leader + standby, via a Kubernetes Lease | The leader replicates every publish to the standby *before* acknowledging it. If the leader dies, the standby takes over within the lease duration (≤ 15 s; immediate on a graceful restart) with every unacknowledged message. Clients reconnect on their own; the broker Service has no selector and the leader keeps its EndpointSlice pointed at itself, so both pods stay Ready (rollouts and PDBs work) while traffic reaches only the leader. |
 | collector | One Deployment in a consumer group, scaled by HPA (CPU) or KEDA (queue depth) | A crashed collector's partitions are reassigned after `collector.sessionTimeout` (15 s), and its in-flight batch is redelivered at once. A silent one is redelivered after `broker.visibilityTimeout` (30 s) at the latest. |
 | api | StatefulSet of 3, one WAL volume each, leader elected via a Lease | The leader writes locally (fsync) and replicates synchronously before answering. Standbys serve reads and forward writes. If the leader dies, a standby takes over; it already holds every acknowledged write. |
 

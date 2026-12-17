@@ -259,17 +259,28 @@ func (e *LeaseElector) url(withName bool) string {
 }
 
 func (e *LeaseElector) do(ctx context.Context, method, url string, body any) (*lease, int, error) {
+	var l lease
+	status, err := e.doJSON(ctx, method, url, body, &l)
+	if err != nil {
+		return nil, status, err
+	}
+	return &l, status, nil
+}
+
+// doJSON performs an authenticated API-server request, decoding a
+// successful response into out (if non-nil).
+func (e *LeaseElector) doJSON(ctx context.Context, method, url string, body, out any) (int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return 0, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, rd)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -287,21 +298,22 @@ func (e *LeaseElector) do(ctx context.Context, method, url string, body any) (*l
 	}
 	resp, err := e.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode == http.StatusConflict {
-		return nil, resp.StatusCode, errConflict
+		return resp.StatusCode, errConflict
 	}
 	if resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("ha: %s %s: %s: %s", method, url, resp.Status, strings.TrimSpace(string(data)))
+		return resp.StatusCode, fmt.Errorf("ha: %s %s: %s: %s", method, url, resp.Status, strings.TrimSpace(string(data)))
 	}
-	var l lease
-	if err := json.Unmarshal(data, &l); err != nil {
-		return nil, resp.StatusCode, err
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, err
+		}
 	}
-	return &l, resp.StatusCode, nil
+	return resp.StatusCode, nil
 }
 
 // tryAcquireOrRenew performs one election round and reports whether this

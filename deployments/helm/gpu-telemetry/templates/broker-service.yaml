@@ -8,9 +8,15 @@ metadata:
     app.kubernetes.io/component: broker
 spec:
   type: ClusterIP
+  {{- if .Values.broker.ha.enabled }}
+  # HA: no selector. The elected leader writes this Service's EndpointSlice
+  # (<name>-leader) with its own pod IP, so clients reach only the leader
+  # while every healthy broker pod - leader or synced standby - is Ready.
+  {{- else }}
   selector:
     {{- include "gpu-telemetry.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: broker
+  {{- end }}
   ports:
     - name: mq
       port: {{ .Values.broker.listenPort }}

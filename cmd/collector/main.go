@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -60,6 +61,7 @@ func main() {
 		visibility       = flag.Duration("visibility-timeout", mq.DefaultVisibilityTimeout, "--role=broker: redeliver a delivered message if it isn't acked within this long (consumer crashed or hung)")
 		haLease          = flag.String("ha-lease", "", "--role=broker: enable leader/standby HA using this Kubernetes Lease name (requires running in-cluster with RBAC for coordination.k8s.io leases)")
 		advertiseAddr    = flag.String("advertise-addr", "", "--role=broker with --ha-lease: this pod's address standbys replicate from (default $POD_IP plus the --listen-addr port)")
+		haService        = flag.String("ha-service", "", "--role=broker with --ha-lease: selector-less Service whose EndpointSlice the leader points at itself, so clients reach only the leader")
 		showVersion      = flag.Bool("version", false, "print the version and exit")
 	)
 	tlsFiles := tlsutil.RegisterFlags(flag.CommandLine)
@@ -103,7 +105,7 @@ func main() {
 		runBroker(brokerConfig{
 			listenAddr: *listenAddr, topic: *topic, partitions: *partitions, bufferSize: *bufferSize,
 			drainTimeout: *drainTimeout, progressInterval: *progressInterval, visibility: *visibility,
-			haLease: *haLease, advertiseAddr: *advertiseAddr, identity: *collectorID,
+			haLease: *haLease, advertiseAddr: *advertiseAddr, haService: *haService, identity: *collectorID,
 			serverTLS: serverTLS, clientTLS: clientTLS,
 		}, health)
 	case "collector":
@@ -196,6 +198,7 @@ type brokerConfig struct {
 	partitions, bufferSize                     int
 	drainTimeout, progressInterval, visibility time.Duration
 	haLease, advertiseAddr, identity           string
+	haService                                  string
 	serverTLS, clientTLS                       *tls.Config
 }
 
@@ -205,18 +208,23 @@ func runBroker(cfg brokerConfig, health *healthz.Server) {
 	defer stop()
 
 	var elector ha.Elector
+	var lease *ha.LeaseElector
+	var podIP string
+	var mqPort int
 	if cfg.haLease != "" {
+		_, port, _ := net.SplitHostPort(cfg.listenAddr)
+		mqPort, _ = strconv.Atoi(port)
+		podIP = os.Getenv("POD_IP")
 		addr := cfg.advertiseAddr
 		if addr == "" {
-			_, port, _ := net.SplitHostPort(cfg.listenAddr)
-			addr = net.JoinHostPort(os.Getenv("POD_IP"), port)
+			addr = net.JoinHostPort(podIP, port)
 		}
 		e, err := ha.NewLeaseElector(ha.Config{Name: cfg.haLease, Namespace: os.Getenv("POD_NAMESPACE"), Identity: cfg.identity, Address: addr})
 		if err != nil {
 			log.Error("ha setup failed", "err", err)
 			os.Exit(1)
 		}
-		elector = e
+		elector, lease = e, e
 	}
 
 	node, err := brokerha.Start(ctx, brokerha.Config{
@@ -232,13 +240,27 @@ func runBroker(cfg brokerConfig, health *healthz.Server) {
 	log.Info("broker listening", "addr", node.Addr(), "topic", cfg.topic, "partitions", cfg.partitions, "buffer_size", cfg.bufferSize,
 		"visibility_timeout", cfg.visibility, "drain_timeout", cfg.drainTimeout, "ha", cfg.haLease != "", "tls", cfg.serverTLS != nil, "version", version.Version)
 
-	// Readiness = "serving clients": always for a standalone broker; only
-	// the leader in HA mode, so the broker Service routes to it alone.
+	// Readiness = "healthy": a serving leader, or (HA) a standby holding a
+	// complete copy of the leader's state. Routing is *not* done by
+	// readiness - a permanently unready standby would stall every
+	// Deployment rollout - but by the leader pointing the selector-less
+	// broker Service's EndpointSlice at itself (re-asserted every 2s).
 	readyLoop := func() {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
+		lastPublish := time.Time{}
 		for {
-			health.SetReady(node.Serving() && !broker.Draining())
+			serving := node.Serving()
+			health.SetReady((serving && !broker.Draining()) || (!serving && node.StandbySynced()))
+			if serving && lease != nil && cfg.haService != "" && time.Since(lastPublish) > 2*time.Second {
+				pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				if err := lease.PublishLeaderEndpoint(pctx, cfg.haService, podIP, "mq", mqPort); err != nil {
+					log.Warn("publish leader endpoint failed; retrying", "service", cfg.haService, "err", err)
+				} else {
+					lastPublish = time.Now()
+				}
+				cancel()
+			}
 			select {
 			case <-ctx.Done():
 				return

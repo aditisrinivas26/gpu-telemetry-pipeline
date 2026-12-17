@@ -4,8 +4,9 @@
 // The elected leader serves clients and replicates every state change
 // (topic creation, publish with its offset, ack) to the standby, replying to
 // a publish only after the standby holds it. The standby serves no client
-// RPC (ErrNotLeader - and it fails readiness, so the broker Service doesn't
-// route to it), pulls the leader's log, and keeps an mq.Snapshot of every
+// RPC (ErrNotLeader; in Kubernetes the leader also points the selector-less
+// broker Service's EndpointSlice at itself, so clients don't reach the
+// standby in the first place), pulls the leader's log, and keeps an mq.Snapshot of every
 // unacknowledged message. When it becomes leader it restores that snapshot
 // into its broker: every message that was buffered or in flight on the old
 // leader becomes ready again (redelivered), so an acknowledged publish

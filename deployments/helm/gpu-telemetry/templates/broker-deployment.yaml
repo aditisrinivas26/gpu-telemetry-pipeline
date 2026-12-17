@@ -3,8 +3,9 @@
 # The broker is the collector binary with --role=broker, hosting the custom
 # MQ. Standalone (default): one replica, Recreate. With broker.ha.enabled:
 # ha.replicas pods elect a leader through a Lease; the leader replicates to
-# the standby synchronously, and only the leader passes readiness, so the
-# broker Service routes to it (see internal/brokerha).
+# the standby synchronously. Clients reach only the leader because the
+# selector-less broker Service's EndpointSlice is written by the leader;
+# both pods report Ready when healthy (see internal/brokerha).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -87,6 +88,7 @@ spec:
             - --progress-interval=$(PROGRESS_INTERVAL)
             {{- if $ha }}
             - --ha-lease={{ include "gpu-telemetry.fullname" . }}-broker
+            - --ha-service={{ include "gpu-telemetry.fullname" . }}-broker
             - --collector-id=$(POD_NAME)
             {{- end }}
             {{- include "gpu-telemetry.tlsArgs" . | nindent 12 }}
@@ -102,9 +104,9 @@ spec:
             {{- include "gpu-telemetry.tlsVolumeMount" . | nindent 12 }}
           {{- end }}
           # readinessProbe (/healthz) and livenessProbe (/livez) are
-          # deliberately different endpoints: readiness means "serving
-          # clients" (false while draining, and on an HA standby), liveness
-          # means "making forward progress" (see internal/healthz).
+          # deliberately different endpoints: readiness means "healthy" (the
+          # serving leader, or an HA standby with a complete copy; false
+          # while draining), liveness means "making forward progress".
           readinessProbe:
             httpGet:
               path: /healthz

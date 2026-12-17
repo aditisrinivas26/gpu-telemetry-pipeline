@@ -93,6 +93,13 @@ def check(c, docs):
         errs.append("csv streamers")
     if (c["bha"] or c["aha"]) != bool(kinds("Role")):
         errs.append("rbac presence")
+    bsvc = [d for d in kinds("Service") if d["metadata"]["name"].endswith("-broker")][0]
+    if c["bha"] == ("selector" in bsvc["spec"]):
+        errs.append("broker Service selector (HA must be selector-less, leader-managed)")
+    if c["bha"]:
+        rules = kinds("Role")[0]["rules"]
+        if not any("endpointslices" in r["resources"] for r in rules):
+            errs.append("HA broker Role lacks endpointslices")
     if c["persist"] and not c["aha"] and len(kinds("PersistentVolumeClaim")) != 1:
         errs.append("pvc")
     if c["aha"] and kinds("PersistentVolumeClaim"):

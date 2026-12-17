@@ -146,9 +146,11 @@ broker:
   # Leader/standby HA: replicas >= 2 broker pods elect a leader through a
   # Kubernetes Lease; the leader replicates every publish to the standby
   # *before* acknowledging it, so a leader crash loses no acknowledged
-  # message. Only the leader passes readiness, so the broker Service routes
-  # to it; clients reconnect automatically on failover (~15s worst case,
-  # immediate on a graceful restart). Creates a ServiceAccount + Role for
+  # message. The broker Service is selector-less and the leader points its
+  # EndpointSlice at itself, so clients reach only the leader (every healthy
+  # pod stays Ready, so rollouts work); clients reconnect automatically on
+  # failover (~15s worst case, immediate on a graceful restart). Creates a
+  # ServiceAccount + Role (Leases, EndpointSlices) for
   # Leases.
   ha:
     enabled: false

@@ -177,6 +177,20 @@ security_checks() {
   echo "broker port blocked, replication port blocked, ingest 401 without client cert, plaintext refused, public API 401 without key"
 }
 
+# check_broker_endpoint: the selector-less broker Service must route to
+# exactly the current leader's pod IP (the leader maintains the slice).
+check_broker_endpoint() {
+  local leader ip got
+  leader=$(leader_of broker)
+  ip=$(kubectl -n "$NS" get pod "$leader" -o jsonpath='{.status.podIP}')
+  for _ in $(seq 1 15); do
+    got=$(kubectl -n "$NS" get endpointslice "${FULL}-broker-leader" -o jsonpath='{.endpoints[*].addresses[*]}' 2>/dev/null || true)
+    [ "$got" = "$ip" ] && { echo "broker Service -> leader $leader ($ip)"; return; }
+    sleep 2
+  done
+  fail "broker EndpointSlice points at '$got', leader $leader is $ip"
+}
+
 chaos() {
   log "chaos: kill the broker leader"
   local old new
@@ -185,6 +199,7 @@ chaos() {
   for _ in $(seq 1 30); do new=$(leader_of broker); [ -n "$new" ] && [ "$new" != "$old" ] && break; sleep 2; done
   [ "$new" != "$old" ] || fail "no broker failover"
   echo "broker leader $old -> $new"
+  check_broker_endpoint
   sleep 20
 
   log "chaos: kill the api leader"
@@ -213,6 +228,7 @@ production() {
   gpus=$(api_get https /api/v1/gpus | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
   [ "${gpus:-0}" -gt 0 ] || fail "no GPUs served"
   echo "gpus served: $gpus; broker leader $(leader_of broker); api leader $(leader_of api)"
+  check_broker_endpoint
   security_checks
   chaos
   no_loss
