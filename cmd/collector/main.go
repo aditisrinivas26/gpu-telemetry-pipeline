@@ -304,7 +304,7 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 		rate := logging.Rate(p-lastProcessed, elapsed)
 		lastProcessed = p
 		return []any{"processed", p, "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(),
-			"batches", stats.Batches.Load(), "rate_per_s", rate}
+			"lost", stats.Lost.Load(), "batches", stats.Batches.Load(), "rate_per_s", rate}
 	})
 	defer progress.Stop()
 
@@ -397,5 +397,5 @@ func runCollector(cfg collectorConfig, health *healthz.Server) {
 		}
 	}
 
-	log.Info("shutting down", "processed", stats.Processed.Load(), "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load())
+	log.Info("shutting down", "processed", stats.Processed.Load(), "malformed", stats.Malformed.Load(), "write_errors", stats.WriteErrors.Load(), "lost", stats.Lost.Load())
 }

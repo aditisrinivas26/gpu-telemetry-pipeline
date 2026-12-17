@@ -78,6 +78,9 @@ so this can't be skipped by rendering a subset of templates.
 {{- if and .Values.api.envoy.enabled (ge (int .Values.api.envoy.preStopSleepSeconds) (int .Values.api.terminationGracePeriodSeconds)) -}}
 {{- fail "api.envoy.preStopSleepSeconds must be less than api.terminationGracePeriodSeconds." -}}
 {{- end -}}
+{{- if not (has .Values.pipeline.logLevel (list "debug" "info" "warn" "error")) -}}
+{{- fail (printf "pipeline.logLevel must be debug, info, warn or error (got %q) - every binary rejects anything else at startup." .Values.pipeline.logLevel) -}}
+{{- end -}}
 {{- if not (has .Values.blueGreen.slot (list "" "blue" "green")) -}}
 {{- fail (printf "blueGreen.slot must be \"\", \"blue\" or \"green\" (got %q)." .Values.blueGreen.slot) -}}
 {{- end -}}

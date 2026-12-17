@@ -22,6 +22,10 @@ import (
 // goroutines and read by the progress logger.
 type Counters struct {
 	Processed, Malformed, WriteErrors, Batches atomic.Int64
+	// Lost counts valid entries dropped because the store write failed AND
+	// the broker could not take them back (Nack failed, e.g. the broker
+	// connection died mid-batch) AND local write retries were exhausted.
+	Lost atomic.Int64
 }
 
 // ClampBatchSize bounds --batch-size to [1, store.MaxIngestBatch]: the API
@@ -158,7 +162,18 @@ func (pc *PartitionConsumer) process(msgs []*mq.Message) bool {
 			pc.Stats.WriteErrors.Add(int64(len(entries)))
 			pc.Log.Warn("store write failed; nacking batch for redelivery", "entries", len(entries), "first_offset", valid[0].Offset, "err", putErr)
 			if err := pc.Consumer.NackBatch(ackCtx, valid, putErr); err != nil {
-				pc.Log.Warn("nack failed", "err", err)
+				// The broker can't requeue them (typically: the connection
+				// died mid-batch), and these messages were already dequeued
+				// - this process now holds the only copy. Retry the write
+				// locally instead of silently dropping them.
+				pc.Log.Warn("nack failed; retrying the store write locally", "entries", len(entries), "err", err)
+				if pc.retryWrite(entries) {
+					ok = true
+					pc.Stats.Processed.Add(int64(len(entries)))
+				} else {
+					pc.Stats.Lost.Add(int64(len(entries)))
+					pc.Log.Error("batch lost: store write and broker requeue both failed", "entries", len(entries), "first_offset", valid[0].Offset)
+				}
 			}
 		} else {
 			pc.Stats.Processed.Add(int64(len(entries)))
@@ -179,6 +194,33 @@ func (pc *PartitionConsumer) process(msgs []*mq.Message) bool {
 	}
 	pc.Stats.Batches.Add(1)
 	return ok
+}
+
+// LocalWriteRetries is how many extra store-write attempts a batch gets when
+// it can't be handed back to the broker. Bounded so a collector shutting
+// down (whose pod grace period is 30s) still exits: 3 x (5s timeout +
+// backoff) stays under it.
+var LocalWriteRetries = 3
+
+// retryWrite retries a store write with backoff, independent of the run
+// context: it is only called for a batch this process holds the only copy
+// of, so it is worth finishing even during shutdown.
+func (pc *PartitionConsumer) retryWrite(entries []store.Entry) bool {
+	backoff := WriteBackoffMin
+	for i := 0; i < LocalWriteRetries; i++ {
+		time.Sleep(backoff)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := store.PutAll(ctx, pc.Writer, entries)
+		cancel()
+		if err == nil {
+			return true
+		}
+		pc.Log.Warn("local store write retry failed", "attempt", i+1, "err", err)
+		if backoff *= 2; backoff > WriteBackoffMax {
+			backoff = WriteBackoffMax
+		}
+	}
+	return false
 }
 
 func (pc *PartitionConsumer) nextBackoff() time.Duration {

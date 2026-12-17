@@ -69,10 +69,14 @@ spec:
     # /internal/*); the app port stays collector-only.
     - ports:
         - port: edge
-      {{- if .Values.networkPolicy.apiClients }}
       from:
+        {{- if .Values.networkPolicy.apiClients }}
         {{- toYaml .Values.networkPolicy.apiClients | nindent 8 }}
-      {{- end }}
+        {{- else }}
+        # Same default as the app port above: any pod in this namespace.
+        # (Omitting `from` would admit every source, wider than documented.)
+        - podSelector: {}
+        {{- end }}
     {{- end }}
 ---
 # Streamers and collectors serve only probes on their health port.

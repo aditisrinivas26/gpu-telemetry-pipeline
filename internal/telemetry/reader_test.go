@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -128,5 +129,25 @@ func TestShardCountOneReturnsAllRows(t *testing.T) {
 	got := Shard(rows, 0, 1)
 	if len(got) != len(rows) {
 		t.Fatalf("want all rows, got %d", len(got))
+	}
+}
+
+func TestLoadCSVCapsRetainedErrors(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("timestamp,metric_name,gpu_id,device,uuid,modelName,Hostname,container,pod,namespace,value,labels_raw\n")
+	b.WriteString("2026-12-16T00:00:00Z,m,0,nvidia0,u,model,h,,,,1,\n")
+	for i := 0; i < MaxLoadErrors*3; i++ {
+		b.WriteString("too,few\n")
+	}
+	path := filepath.Join(t.TempDir(), "bad.csv")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := LoadCSV(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Skipped != MaxLoadErrors*3 || len(res.Errors) != MaxLoadErrors || len(res.Rows) != 1 {
+		t.Fatalf("skipped=%d errors=%d rows=%d", res.Skipped, len(res.Errors), len(res.Rows))
 	}
 }

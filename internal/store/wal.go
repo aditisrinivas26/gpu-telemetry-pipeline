@@ -2,9 +2,12 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"sync"
 )
@@ -68,7 +71,23 @@ func (w *WAL) appendLocked(e Entry) error {
 		return fmt.Errorf("store: wal encode: %w", err)
 	}
 	data = append(data, '\n')
+	return w.writeSyncLocked(data)
+}
+
+// writeSyncLocked appends data and fsyncs. If the write itself fails part
+// way (e.g. ENOSPC on a full PVC), the file is truncated back to its size
+// before the write, so a torn record is never left in place for the next
+// successful append to be glued onto - which would make that next, good
+// entry unparseable on replay. Callers hold w.mu.
+func (w *WAL) writeSyncLocked(data []byte) error {
+	var before int64 = -1
+	if fi, err := w.f.Stat(); err == nil {
+		before = fi.Size()
+	}
 	if _, err := w.f.Write(data); err != nil {
+		if before >= 0 {
+			_ = w.f.Truncate(before)
+		}
 		return fmt.Errorf("store: wal write: %w", err)
 	}
 	return w.f.Sync()
@@ -96,10 +115,7 @@ func (w *WAL) AppendBatch(entries []Entry) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, err := w.f.Write(buf); err != nil {
-		return fmt.Errorf("store: wal write: %w", err)
-	}
-	return w.f.Sync()
+	return w.writeSyncLocked(buf)
 }
 
 // Compact rewrites the WAL to contain exactly entries - normally the
@@ -183,37 +199,77 @@ func (w *WAL) Close() error {
 // every entry before it is still replayed; Append's fsync means that
 // situation is already as rare as this kind of durability can make it.
 func ReplayWAL(path string, dst Writer) (int, error) {
+	n, _, err := replayWAL(path, dst)
+	return n, err
+}
+
+// maxWALLine bounds one WAL record. A real entry is a few hundred bytes; a
+// longer "line" can only be corruption (e.g. garbage blocks after an
+// unclean power loss), and is skipped rather than failing the replay.
+const maxWALLine = 1 << 20
+
+// replayWAL is ReplayWAL that also reports how many lines were skipped as
+// unparseable. Skipping is deliberate and never fatal: a corrupt line must
+// not make the api crash-loop on startup forever (the original
+// bufio.Scanner returned ErrTooLong for any line over its buffer, which did
+// exactly that). Every skip is counted and logged, so corruption is visible
+// rather than silent - only a torn *final* line is expected in normal
+// operation (a crash mid-append).
+func replayWAL(path string, dst Writer) (replayed, skipped int, err error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("store: open wal %s for replay: %w", path, err)
+		return 0, 0, fmt.Errorf("store: open wal %s for replay: %w", path, err)
 	}
 	defer f.Close()
 
 	ctx := context.Background()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	count := 0
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	r := bufio.NewReaderSize(f, 64*1024)
+	var line []byte
+	tooLong := false // current line exceeded maxWALLine; discard until '\n'
+	for {
+		chunk, rerr := r.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(chunk) > maxWALLine+1 { // +1: the '\n' itself
+				tooLong, line = true, line[:0]
+			} else {
+				line = append(line, chunk...)
+			}
 		}
-		var e Entry
-		if err := json.Unmarshal(line, &e); err != nil {
-			continue // truncated/corrupt final line; see doc comment
+		if rerr == bufio.ErrBufferFull {
+			continue // same line continues in the next chunk
 		}
-		if err := dst.Put(ctx, e); err != nil {
-			return count, fmt.Errorf("store: replay entry %d: %w", count, err)
+
+		// End of a line (or of the file).
+		if tooLong {
+			skipped++
+			tooLong = false
+		} else if rec := bytes.TrimSpace(line); len(rec) > 0 {
+			var e Entry
+			if json.Unmarshal(rec, &e) != nil || e.UUID == "" {
+				skipped++
+			} else if err := dst.Put(ctx, e); err != nil {
+				return replayed, skipped, fmt.Errorf("store: replay entry %d: %w", replayed, err)
+			} else {
+				replayed++
+			}
 		}
-		count++
+		line = line[:0]
+
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return replayed, skipped, fmt.Errorf("store: read wal %s: %w", path, rerr)
+		}
 	}
-	if err := scanner.Err(); err != nil {
-		return count, fmt.Errorf("store: scan wal %s: %w", path, err)
+	if skipped > 0 {
+		slog.Warn("skipped unparseable wal lines during replay (a torn final line after a crash is expected; more than one suggests corruption)",
+			"wal_path", path, "skipped", skipped, "replayed", replayed)
 	}
-	return count, nil
+	return replayed, skipped, nil
 }
 
 // PersistentStore wraps a MemoryStore with a WAL so every write survives a
@@ -271,7 +327,7 @@ func NewPersistentStore(path string, opts ...Option) (*PersistentStore, int, err
 
 func newPersistentStoreLocked(path string, opts ...Option) (*PersistentStore, int, error) {
 	ms := NewMemoryStore(opts...)
-	n, err := ReplayWAL(path, ms)
+	n, skipped, err := replayWAL(path, ms)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: replay %s: %w", path, err)
 	}
@@ -287,7 +343,12 @@ func newPersistentStoreLocked(path string, opts ...Option) (*PersistentStore, in
 		return nil, 0, err
 	}
 	ps := &PersistentStore{MemoryStore: ms, wal: wal}
-	if n > 0 {
+	// Compact whenever the file held anything, valid or not: rewriting it
+	// also removes skipped garbage and any torn final line, so the first
+	// new append can't be glued onto a fragment (with n == 0 and only a
+	// torn line present, the old "n > 0" condition skipped compaction and
+	// the next good entry became unparseable).
+	if n > 0 || skipped > 0 {
 		if err := ps.Compact(); err != nil {
 			_ = wal.Close()
 			return nil, 0, fmt.Errorf("store: compact %s after replay: %w", path, err)

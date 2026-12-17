@@ -6,7 +6,11 @@ slot "{{ .Values.blueGreen.router.activeSlot }}" (api pods labelled app.kubernet
 
 Cut over (or roll back) with:
 
-  helm upgrade {{ .Release.Name }} <chart> --reuse-values --set blueGreen.router.activeSlot=<blue|green>
+  helm upgrade {{ .Release.Name }} <chart> --reset-then-reuse-values --set blueGreen.router.activeSlot=<blue|green>
+
+The slot releases must be in this namespace ({{ .Release.Namespace }}).
+{{- if .Values.api.envoy.enabled }} The "edge" port only has endpoints if the
+active slot release also has api.envoy.enabled=true.{{ end }}
 {{- else -}}
 Elastic GPU Telemetry Pipeline deployed as release "{{ .Release.Name }}".
 
@@ -37,7 +41,7 @@ which refuses /internal/*:
 This release is blue/green slot "{{ .Values.blueGreen.slot }}". The stable entry point is the router
 release's Service ({{ .Values.blueGreen.router.name }}); switch slots with:
 
-  helm upgrade <router-release> <chart> --reuse-values --set blueGreen.router.activeSlot=<blue|green>
+  helm upgrade <router-release> <chart> --reset-then-reuse-values --set blueGreen.router.activeSlot=<blue|green>
 {{- end }}
 
 Logs are JSON at level "{{ .Values.pipeline.logLevel }}" (pipeline.logLevel); the broker exposes
@@ -45,7 +49,7 @@ Prometheus metrics (queue depth per partition) on :{{ .Values.broker.healthPort 
 
 To scale streamers/collectors (up to 10 each):
 
-  helm upgrade {{ .Release.Name }} <chart> --reuse-values --set streamer.replicaCount=5 --set collector.replicaCount=5
+  helm upgrade {{ .Release.Name }} <chart> --reset-then-reuse-values --set streamer.replicaCount=5 --set collector.replicaCount=5
 {{- if .Values.api.persistence.enabled }}
 
 The api gateway persists telemetry to a PersistentVolumeClaim

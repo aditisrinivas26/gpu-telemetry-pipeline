@@ -48,14 +48,20 @@ spec:
         - name: api
           image: "{{ include "gpu-telemetry.image" (dict "image" .Values.api.image "global" .Values.global) }}"
           imagePullPolicy: {{ .Values.api.image.pullPolicy }}
-          {{- if .Values.api.auth.enabled }}
           env:
+            # Soft memory limit for Go's GC = the container's hard limit
+            # (in bytes), so the GC collects before the kernel OOM-kills.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+            {{- if .Values.api.auth.enabled }}
             - name: API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "gpu-telemetry.fullname" . }}-api-auth
                   key: api-key
-          {{- end }}
+            {{- end }}
           args:
             - --addr=:{{ .Values.api.port }}
             - --max-samples-per-gpu={{ .Values.api.maxSamplesPerGPU }}
@@ -97,15 +103,29 @@ spec:
           # flips to 503 during a graceful shutdown by design, and would
           # still report "ok" even if the store's internal lock were wedged,
           # since it never touches the store at all.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.api.startupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.api.startupProbe.failureThreshold }}
           readinessProbe:
             httpGet:
               path: /healthz
               port: http
             periodSeconds: 2
+          # /livez takes the store's read lock (unlike /healthz), so give it
+          # room: the 1s default timed out on a CPU-throttled pod busy
+          # ingesting a backlog, and liveness killed a healthy process
+          # (observed on minikube). 5s x 3 still catches a real deadlock
+          # within ~45s.
           livenessProbe:
             httpGet:
               path: /livez
               port: http
+            timeoutSeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
         {{- if .Values.api.envoy.enabled }}

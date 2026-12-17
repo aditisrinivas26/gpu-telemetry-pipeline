@@ -53,8 +53,8 @@ Kafka-flavored mental model, kept deliberately minimal:
 - **Ordered, gapless offsets.** A per-partition 1-slot semaphore
   serializes "assign offset, then enqueue", so offsets always match
   delivery order even with many concurrent publishers, and an abandoned
-  publish never burns an offset (`TestOffsetsMatchDeliveryOrderUnder
-  ConcurrentPublishers`). Ordering guarantees, and why strict FIFO isn't
+  publish never burns an offset
+  (`TestOffsetsMatchDeliveryOrderUnderConcurrentPublishers`). Ordering guarantees, and why strict FIFO isn't
   needed, are covered in [docs/DESIGN_ANALYSIS.md](docs/DESIGN_ANALYSIS.md)
   section 7.
 - **Batch RPCs.** `PublishBatch`, `FetchBatch` (long-poll for the first
@@ -154,9 +154,12 @@ with inclusive start/end filters" directly.
 retained entry count would exceed the cap, `Put` evicts the oldest entries
 to make room, so a collector streaming forever cannot grow one GPU's
 history - and therefore the process's memory - without bound.
-`GPU.SampleCount` is a lifetime counter and is deliberately *not*
-decremented by eviction, so it still answers "how many samples has this
-GPU ever reported" even once old ones have rolled off.
+`GPU.SampleCount` is deliberately *not* decremented by eviction, so within
+one process it answers "how many samples has this GPU reported" even once
+old ones have rolled off. It is per process, not durable: after a restart
+it is rebuilt from the replayed WAL, which compaction has already reduced
+to the retained window. So after a restart it equals the retained count,
+not the all-time count.
 
 **Idempotent writes.** A collector can retry the same message (e.g. an ack
 that got lost in flight) and would otherwise double-count it. `Put`
@@ -212,8 +215,8 @@ original file exactly as it was (temp file abandoned, harmless) or the
 fully-compacted one (nothing in between is ever observable).
 `NewPersistentStore` calls this once automatically right after every
 replay - free, since replay already read the whole file into memory -
-bounding growth across restarts with no configuration; `--wal-compact-
-interval` (off by default; the Helm chart sets it to `1h`) additionally
+bounding growth across restarts with no configuration; `--wal-compact-interval`
+(off by default; the Helm chart sets it to `1h`) additionally
 compacts on a running interval, for a process that doesn't restart often
 enough for that alone to be enough. `PersistentStore` serializes `Put`
 against `Compact` with its own lock (spanning both of `Put`'s two steps -
@@ -389,7 +392,7 @@ everywhere, not the same one twice.
   This means a slow collector tier directly slows down streamers (by
   design - better to have producers wait than for the broker process to
   run out of memory), and it's why the broker's partition count and buffer
-  size (`broker.partitions`, `broker.bufferSize`) are the two knobs that
+  size (Helm `pipeline.partitions`, `pipeline.bufferSize`) are the two knobs that
   matter most for sizing a real deployment: too few partitions and
   collector replicas beyond that count sit idle (`mq.AssignPartitions`
   gives them nothing); too small a buffer and a brief collector hiccup
@@ -486,14 +489,23 @@ everywhere, not the same one twice.
   counts as delivered when fetched, and is redelivered only if
   explicitly Nacked. Graceful shutdown is covered (collectors finish and
   ack their in-flight batch; the broker drains its buffers), but a
-  collector that *crashes* mid-batch loses that batch. docs/DESIGN_ANALYSIS.md
+  collector that *crashes* mid-batch loses that batch
+  (`TestCrashedConsumerBatchIsNotRedelivered` pins this). A collector that
+  merely *loses its broker connection* mid-batch retries the store write
+  itself, and counts any batch it still can't place as `lost` in its logs.
+  docs/DESIGN_ANALYSIS.md section 2 has the full failure-mode table, and
   section 7 sketches the lease/visibility-timeout design that would close
-  this. It becomes more important with dynamic consumer groups.
+  the crash case. It becomes more important with dynamic consumer groups.
+- WAL replay tolerates corruption: torn, garbage or over-long lines are
+  skipped, counted and logged rather than failing startup. Skipped lines
+  are, by definition, entries that can't be recovered.
 - Per-GPU retention is bounded (`--max-samples-per-gpu`, default 10000):
   queries and summaries only ever see the most recent window of samples
   for a given GPU, not its full lifetime history, once that cap is
-  exceeded. `SampleCount`/`total_samples` remain lifetime counters even
-  after older entries have been evicted.
+  exceeded. `SampleCount`/`total_samples` aren't reduced by eviction
+  within a process, but after a restart they're rebuilt from the
+  compacted WAL, so they then equal the retained count (see "Bounded
+  retention" above).
 - `GET /api/v1/gpus/{id}/telemetry` resolves `{id}` against `uuid` first,
   then falls back to `gpu_id` only if exactly one known GPU has it -
   `gpu_id` repeats across hosts (every host has a "gpu 0"), so an ambiguous
@@ -767,11 +779,20 @@ kubectl port-forward svc/gpu-telemetry-gpu-telemetry-api 8080:8080
 ```
 
 Scaling streamers/collectors (up to 10 each, per the exercise's cap) is a
-`helm upgrade --set streamer.replicaCount=... --set
+`helm upgrade gpu-telemetry deployments/helm/gpu-telemetry
+--reset-then-reuse-values --set streamer.replicaCount=... --set
 collector.replicaCount=...` away - each replica is rendered as its own
 single-replica Deployment with `--shard-index` baked into its args at
 template time, so no manual per-replica configuration, and no particular
 Kubernetes version's downward-API surface, is needed.
+
+**Upgrading an existing release:** use `--reset-then-reuse-values`
+(Helm ≥ 3.14), not `--reuse-values`. `--reuse-values` reuses *only* the
+release's stored values, so values keys added by a newer chart don't exist
+at all, and the templates fail with a nil-pointer error. This was reproduced
+upgrading a release installed from an older version of this chart.
+`--reset-then-reuse-values` starts from the new chart's defaults, then
+applies the release's previous values and any `--set`.
 
 ## Sample user workflow
 

@@ -77,8 +77,12 @@ networkPolicy:
 #   helm install gpu-router <chart> --set blueGreen.routerOnly=true \
 #        --set blueGreen.router.activeSlot=blue
 #   # cut over (and back) atomically by changing one selector label:
-#   helm upgrade gpu-router <chart> --reuse-values --set blueGreen.router.activeSlot=green
-# See docs/DESIGN_ANALYSIS.md "Blue/green" for history/cutover caveats.
+#   helm upgrade gpu-router <chart> --reset-then-reuse-values --set blueGreen.router.activeSlot=green
+# All three releases must be in the same namespace (a Service only selects
+# pods in its own namespace). If the router release sets api.envoy.enabled
+# (to expose the "edge" port), both slot releases must enable Envoy too,
+# or that port has no endpoints. See docs/DESIGN_ANALYSIS.md "Blue/green"
+# for history/cutover caveats.
 blueGreen:
   slot: ""         # "" (off), "blue" or "green": labels every pod app.kubernetes.io/slot
   routerOnly: false # render only the router Service (for the router release)
@@ -287,10 +291,33 @@ api:
     repository: gpu-telemetry-api
     tag: latest
     pullPolicy: IfNotPresent
+  # The api must not count as "live" until the WAL replay finishes: it only
+  # starts listening afterwards, and replaying a full retention window takes
+  # tens of seconds at this CPU limit (measured: 12.95M entries in 24.5s on
+  # 12 unthrottled cores). Without a startupProbe, the livenessProbe
+  # (3 failures x 10s) killed the pod mid-replay, so it could never start
+  # again (reproduced on minikube). Liveness only begins once this succeeds;
+  # periodSeconds x failureThreshold is the replay budget (here 10 min).
+  startupProbe:
+    periodSeconds: 5
+    failureThreshold: 120
+  # Memory is set by retention, not by traffic: roughly
+  #   GPUs x maxSamplesPerGPU x ~450 B   (+ GC headroom)
+  # measured at ~640-810 MB of heap for the sample fleet's 152 GPUs at the
+  # default 10000 samples/GPU. The previous 512Mi limit was OOM-killed once
+  # retention filled, then again on every replay (reproduced on minikube).
+  # GOMEMLIMIT is set from this limit (see api-deployment.yaml) so Go's GC
+  # works harder before the kernel OOM-kills the pod. Lower
+  # maxSamplesPerGPU, or raise this, for larger fleets. The request stays
+  # small so the chart schedules on small dev clusters; in production, set
+  # requests.memory near real usage. A pod using far more than its request
+  # is the kernel's first victim when the *node* runs out of memory
+  # (observed on an overcommitted minikube VM: the api was killed at 308 MB,
+  # far below its limit, to make room for another workload).
   resources:
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 256Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1536Mi

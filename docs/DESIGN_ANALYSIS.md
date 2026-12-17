@@ -87,7 +87,7 @@ Contents:
 | **api** (`cmd/api serve`) | (1) `/healthz` → 503 "draining" (`apiserver.WithReadiness`) while the listener keeps serving; (2) wait `--drain-delay` for the endpoints controller and kube-proxy (and Envoy) to stop routing here; (3) `srv.Shutdown`, which waits for in-flight requests up to `--shutdown-timeout`, then force-close; (4) only then `closer.Close()`, which stops the compaction goroutine, fsyncs and closes the WAL, and releases the WAL lock; (5) `main` returns only after all four steps. A second signal kills immediately. | `drainDelaySeconds` 5 + `shutdownTimeoutSeconds` 15 < `terminationGracePeriodSeconds` 30, **enforced at render time** | `api.*Seconds` |
 | **api WAL** | `store.NewPersistentStore` takes an exclusive `flock` on `<wal>.lock` *before* replay and holds it for the store's life. A successor waits, logging "waiting for another process to release the wal lock", until its predecessor exits (the kernel releases a flock even on crash), then replays everything the predecessor wrote. | `store.WALLockTimeout` 2m | n/a |
 | **broker** (`--role=broker`) | Readiness off; `StartDraining()` makes `Publish`/`PublishBatch` return `ErrDraining`, while Fetch/Ack/Nack keep working; `WaitDrained` until every partition is empty or `--drain-timeout`; then close. Logs `broker draining buffered=N`, then `broker drained` or `drain timed out; dropping remaining`. | `drainTimeoutSeconds` 15 < grace 30, enforced | `broker.drainTimeoutSeconds` |
-| **collector** | Fetches run under `context.WithoutCancel(ctx)` with a 1s deadline (`collector.FetchWindow`), never a cancelled context, and the broker polls for `deadline − 250ms` (`fetchReplyGrace`), so it always answers while the client still listens. A batch already fetched is always written and Acked, or Nacked, under fresh bounded contexts (5s write, 2s ack) before `Run` returns. `ctx` is checked only between batches. | ~1s idle, ≤ ~8s mid-batch; grace 30 | `collector.terminationGracePeriodSeconds` |
+| **collector** | Fetches run under `context.WithoutCancel(ctx)` with a 1s deadline (the `internal/collector` package's `FetchWindow` variable), never a cancelled context, and the broker polls for `deadline − 250ms` (`fetchReplyGrace`), so it always answers while the client still listens. A batch already fetched is always written and Acked, or Nacked, under fresh bounded contexts (5s write, 2s ack) before `Run` returns. `ctx` is checked only between batches. | ~1s idle, ≤ ~8s mid-batch; grace 30 | `collector.terminationGracePeriodSeconds` |
 | **streamer** | Stops within one `--interval`. While the broker is draining, `IsDraining` rows are counted (`dropped_while_broker_draining`) and dropped with a single INFO line rather than a WARN per row; the CSV is replayed anyway. | grace 15 | `streamer.terminationGracePeriodSeconds` |
 | **health server** | `Close` is bounded (2s, then force-close); `ReadHeaderTimeout` 5s. | 2s | n/a |
 | **Envoy sidecar** | Native `preStop: sleep` (Kubernetes ≥ 1.30) keeps the proxy up through the api's drain window. Without it, Envoy exits on SIGTERM at the same instant as the api and cuts off requests the api is still draining. | `preStopSleepSeconds` 20 < grace, enforced | `api.envoy.preStopSleepSeconds` |
@@ -118,6 +118,27 @@ Contents:
     - The same check after two earlier api-pod deletions gave 50,887 = 50,887 and 51,525 = 51,525.
     - At 10/10 shards the overlap couldn't happen on the single node: the replacement sat in `FailedScheduling: Insufficient cpu` until the old pod released its CPU request. That's why the lock was exercised at 3/3.
 
+### Failure modes: what the code does today vs. what is only recommended
+
+| Event | Implemented behavior | Covered by |
+|---|---|---|
+| Collector gets SIGTERM mid-batch | Finishes the write, then Acks the batch (or Nacks it so the broker redelivers). Nothing is lost. | `TestPartitionConsumerFinishesInFlightBatchOnShutdown` |
+| Broker connection dies mid-batch; store write succeeds | Entries are stored. The Ack is lost too, so the broker's `acked` counter undercounts, but nothing is lost or duplicated. | (stats only) |
+| Broker connection dies mid-batch; store write fails | The Nack can't reach the broker, and the collector holds the only copy. It retries the write locally (`LocalWriteRetries` = 3, with backoff). If every retry fails, the entries are counted in `Lost` (progress and shutdown logs) and an ERROR is logged. Before this audit they were dropped silently. | `TestBatchSurvivesConnectionLossWhenStoreRecovers`, `TestBatchLossIsCountedWhenEverythingFails` |
+| Collector **crashes** (SIGKILL, OOM) mid-batch | **The batch is lost.** The broker has no in-flight or visibility-timeout tracking, so fetched-but-unacked messages are never redelivered. | `TestCrashedConsumerBatchIsNotRedelivered` (pins the limitation) |
+| Broker crashes | Everything buffered is lost (single in-memory broker). | documented SPOF |
+| api crashes mid-append | A torn final WAL line is skipped on replay, and the post-replay compaction removes it before any new append. | `TestTornTailIsCompactedAwayBeforeNewAppends` |
+| WAL write fails part-way (e.g. a full PVC) | The file is truncated back to its pre-write size, so no torn record is left for the next append to be glued onto. The write error is returned; the collector Nacks and retries. | code path only; a partial write isn't reproducible in a unit test |
+| Corrupt or over-long WAL lines | Skipped, counted and logged at WARN; every valid line around them still replays. Before this audit, a line over 1 MiB made replay fail, so the api could never start again. | `TestReplaySkipsCorruptionWithoutFailingStartup` |
+| api pod replaced while the old one drains | The successor waits on the WAL flock, then replays everything. | `TestSecondStoreWaitsForFirstToClose`, live minikube run |
+| api restarts with a large WAL | A `startupProbe` (10 min budget) holds off liveness until replay finishes. Before this, the liveness probe killed the pod mid-replay (nothing listens until replay is done), so it could never start again. | live minikube run (reproduced on the old chart; fixed chart replayed 740k entries and became ready) |
+| api memory as retention fills | Memory limit 1536 Mi (was 512 Mi), with `GOMEMLIMIT` set from it. Under the old chart the pod was `OOMKilled` inside its own cgroup at ~522 MB RSS and crash-looped on every replay. | live minikube run; kernel log |
+
+**Only recommended (not implemented):**
+- Broker-side in-flight tracking, i.e. leases with a visibility timeout, which is what would make a consumer *crash* lossless (section 7).
+- A replicated broker or an external log, for broker crashes.
+- `ReadWriteOncePod` on CSI storage.
+
 **Recommended on a CSI storage class:** also set the PVC's access mode to `ReadWriteOncePod` (GA in Kubernetes 1.29). The scheduler then refuses to start the second pod at all, which is defence in depth on top of the flock. minikube's hostpath provisioner isn't CSI, so the chart keeps `ReadWriteOnce` by default.
 
 ---
@@ -139,7 +160,7 @@ helm install gpu-blue   deployments/helm/gpu-telemetry --set blueGreen.slot=blue
 helm install gpu-green  deployments/helm/gpu-telemetry --set blueGreen.slot=green   # e.g. new image tag
 helm install gpu-router deployments/helm/gpu-telemetry --set blueGreen.routerOnly=true --set blueGreen.router.activeSlot=blue
 # cut over (and roll back) atomically:
-helm upgrade gpu-router deployments/helm/gpu-telemetry --reuse-values --set blueGreen.router.activeSlot=green
+helm upgrade gpu-router deployments/helm/gpu-telemetry --reset-then-reuse-values --set blueGreen.router.activeSlot=green
 ```
 
 - **`blueGreen.slot`** labels every pod `app.kubernetes.io/slot`. It is a pod-template label only, never part of a selector, because selectors are immutable and the per-release Services already select by `app.kubernetes.io/instance`.
@@ -310,7 +331,8 @@ Measured per-hop costs (loopback, so pure software overhead with no network late
 | Batched, memory, publish ×1000 | **860k msg/s** |
 | Batched + WAL (fsync per ingest batch) | **72k msg/s** |
 | **2 GB**: 12.95M rows, 2,048 MB of CSV, memory store | **654k msg/s, 103.5 MB/s, 19.8 s**; heap 642 MB (bounded by retention) |
-| 2 GB-scale WAL run | not run here: the host disk had < 1 GB free, and the WAL is about 1.66 bytes per CSV byte (166 MB for 100 MB of CSV); the 100 MB WAL run gave 72k msg/s |
+| **2 GB with WAL**: 12.95M rows, fsync per ingest batch | **98.6k msg/s, 131 s**; 3.39 GB WAL (about 1.66 bytes per CSV byte); heap 810 MB |
+| Restart on that 3.4 GB WAL (`cmd/api --wal-path`) | ready after **24.5 s** (all 12.95M entries replayed); peak RSS 1.77 GB; post-replay compaction shrank the file to **398 MB** (the 1.52M retained entries) |
 | Target `--rate=1000000` for 10 s | **655k msg/s**: saturated |
 | Target `--rate=100000` for 10 s | 99.9k msg/s: met exactly |
 
@@ -353,7 +375,10 @@ So "processed in nanoseconds" is true only of the in-memory bookkeeping: counter
 ### Sizing formulas (from the measurements)
 
 - **Broker memory** ≈ `partitions × bufferSize × ~300 B` (`Message` struct plus a ~165 B payload). The default 10 × 256 is under 1 MB. To absorb a `T`-second collector stall at rate `R`, `bufferSize ≥ R × T / partitions`. For example, 1M/s, 1 s, 20 partitions gives 50k per partition, about 300 MB, so raise `broker.resources.limits.memory` from 256 Mi accordingly.
-- **API memory** ≈ `GPUs × maxSamplesPerGPU × ~400–500 B` per entry, including slice slack (measured: 1.52M retained entries ≈ 600 MB heap). Retention fills at `R / GPUs` samples per second per GPU, so at high rates memory is set by retention, not by rate.
+- **API memory** ≈ `GPUs × maxSamplesPerGPU × ~400–500 B` per entry, including slice slack. Measured: 1.52M retained entries ≈ 600 MB heap.
+  - Replay temporarily needs more: 1.77 GB peak RSS replaying a 3.4 GB, 12.95M-entry WAL, unthrottled and without `GOMEMLIMIT`.
+  - The chart's former 512 Mi limit was below the default retention for the 152-GPU sample fleet, and was OOM-killed live. The chart now sets 1536 Mi plus `GOMEMLIMIT`.
+  - Retention fills at `R / GPUs` samples per second per GPU, so at high rates memory is set by retention, not by rate.
 - **WAL size** ≈ 262 B per entry, and it grows at `R × 262 B/s` between compactions. At 1M/s that is about **940 GB/hour**. The chart's 1 Gi PVC and 1 h compaction interval are sized for this demo (around 1 msg/s per shard), not for high rates, and would fill in about 4 s at 1M/s.
 - **fsync budget:** throughput ≈ `batch × 1/fsync_latency`. On macOS: 500 / 4 ms ≈ 125k/s theoretical, 72k measured. On Linux NVMe at ~0.2 ms: about 2.5M/s theoretical, bounded by encoding long before then.
 - **Partitions and consumers:** one batched partition consumer moved 385k msg/s on loopback. In a cluster, with 0.3 ms RTT and real CPU limits, plan on about 50–100k msg/s per partition consumer. Partitions cap consumer parallelism, so `partitions ≥ ceil(R / per-partition rate)`. Collectors beyond `partitions` sit idle (`AssignPartitions`).
@@ -394,7 +419,7 @@ The parts that don't:
 
 ### Other scale notes
 
-- **The streamer loads the whole CSV into memory** (`telemetry.LoadCSV`), so a 2 GB CSV would need about 4–5 GB of `Row` structs per streamer. A streaming reader (re-opening and seeking on loop) is the fix if the input is ever that large. `loadgen` generates rows instead, which is why the 2 GB test didn't hit this.
+- **The streamer loads the whole CSV into memory** (`telemetry.LoadCSV`), so a 2 GB CSV would need about 3.1 GB of heap per streamer. That figure is measured: 631 MB of heap for a 408 MB, 1M-row CSV of real-format rows, about 1.55× the file size, loaded in about 1 s. A streaming reader (re-opening and seeking on loop) is the fix if the input is ever that large. `loadgen` generates rows instead, which is why the 2 GB test didn't hit this.
 - **`--max-samples-per-gpu` eviction** is O(1) amortized for in-order data (a reslice), but out-of-order inserts cost O(retained) each (17 µs at 10k). Timestamp-sorted ingestion per partition, covered in section 7, keeps the common case on the fast path.
 
 ---

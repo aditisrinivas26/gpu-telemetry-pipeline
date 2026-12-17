@@ -1,5 +1,11 @@
 # Fresh-checkout verification report
 
+> **Point-in-time report.** This report describes the repository at commit `7aa751f`
+> (2026-12-17). Its test counts and coverage figures ("138 tests", "matches
+> README") are for that commit. Later work added tests, flags and chart
+> options; README.md's "Build & test" section has the current figures, and
+> docs/DESIGN_ANALYSIS.md covers the later changes.
+
 **What this is.** A `git clone` of
 `https://github.com/aditisrinivas26/gpu-telemetry-pipeline.git` into a brand
 new, empty temporary directory — not the existing working copy — followed by

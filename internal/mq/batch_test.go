@@ -340,3 +340,40 @@ func TestCancelledFetchLosesMessageButDeadlineFetchDoesNot(t *testing.T) {
 		t.Fatalf("message published after a deadline-bounded fetch must be delivered next: %+v, %v", got, err)
 	}
 }
+
+// TestCrashedConsumerBatchIsNotRedelivered pins the documented crash
+// semantics: the broker has no in-flight/visibility-timeout tracking, so a
+// batch fetched by a consumer that then dies without Ack or Nack is gone -
+// delivered, never redelivered. Graceful shutdown avoids this (consumers
+// finish their batch); a crash does not. If a visibility timeout is ever
+// added, this test should flip to asserting redelivery.
+func TestCrashedConsumerBatchIsNotRedelivered(t *testing.T) {
+	server, broker := startTestServer(t)
+	bg := context.Background()
+	topic, _ := broker.EnsureTopic("crash", 1, 16)
+	for i := 0; i < 3; i++ {
+		_, _ = topic.PublishToPartition(bg, 0, "k", []byte("x"))
+	}
+	crashing, err := Dial(server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := crashing.NewConsumer("crash", 0, "c1").NextBatch(bg, 10); err != nil || len(got) != 3 {
+		t.Fatalf("fetch: %d %v", len(got), err)
+	}
+	_ = crashing.Close() // "crash": no Ack, no Nack
+
+	survivor, err := Dial(server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer survivor.Close()
+	ctx, cancel := context.WithTimeout(bg, fetchReplyGrace+300*time.Millisecond)
+	defer cancel()
+	if _, err := survivor.NewConsumer("crash", 0, "c2").NextBatch(ctx, 10); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected no redelivery after a consumer crash (documented limitation), got %v", err)
+	}
+	if st := topic.Stats()[0]; st.Delivered != 3 || st.Acked != 0 || st.Buffered != 0 {
+		t.Fatalf("stats: %+v", st)
+	}
+}

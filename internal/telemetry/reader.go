@@ -14,7 +14,20 @@ import (
 type LoadResult struct {
 	Rows    []Row
 	Skipped int
-	Errors  []error
+	// Errors holds the first MaxLoadErrors per-line errors (Skipped is the
+	// full count): enough to diagnose a bad file without an arbitrarily
+	// malformed one growing this slice without bound.
+	Errors []error
+}
+
+// MaxLoadErrors caps LoadResult.Errors.
+const MaxLoadErrors = 100
+
+func (r *LoadResult) skip(err error) {
+	r.Skipped++
+	if len(r.Errors) < MaxLoadErrors {
+		r.Errors = append(r.Errors, err)
+	}
 }
 
 // LoadCSV reads every data row (the header, if present, is detected and
@@ -40,8 +53,7 @@ func LoadCSV(path string) (*LoadResult, error) {
 		}
 		lineNum++
 		if err != nil {
-			result.Skipped++
-			result.Errors = append(result.Errors, fmt.Errorf("line %d: %w", lineNum, err))
+			result.skip(fmt.Errorf("line %d: %w", lineNum, err))
 			continue
 		}
 		if lineNum == 1 && isHeader(rec) {
@@ -49,8 +61,7 @@ func LoadCSV(path string) (*LoadResult, error) {
 		}
 		row, err := rowFromRecord(rec)
 		if err != nil {
-			result.Skipped++
-			result.Errors = append(result.Errors, fmt.Errorf("line %d: %w", lineNum, err))
+			result.skip(fmt.Errorf("line %d: %w", lineNum, err))
 			continue
 		}
 		result.Rows = append(result.Rows, row)
