@@ -36,10 +36,13 @@ Kafka-flavored mental model, kept deliberately minimal:
 - **Context cancellation & timeouts.** Every blocking call
   (`Publish`/`Next`) takes a `context.Context` and honors cancellation and
   deadlines via `select`.
-- **Ack / error handling.** Consumers call `Ack` on success or `Nack` on
-  failure. `Nack` makes a best-effort, non-blocking attempt to requeue the
-  message (dropping and counting it if the buffer is full) - a `Nack` can
-  never deadlock the caller.
+- **Ack / error handling, at-least-once.** Delivered messages are tracked
+  as in flight until the consumer calls `Ack` (done) or `Nack`
+  (redeliver now, ahead of newer messages, in offset order). If neither
+  arrives within the **visibility timeout** (`--visibility-timeout`,
+  default 30 s), say because the consumer crashed, the broker redelivers
+  the message itself. `TestCrashedConsumerBatchIsRedelivered` proves a
+  crashed consumer's batch is no longer lost.
 - **Clean `Close()`, zero goroutine leaks.** `Broker.Close()` only closes a
   shared signal channel; the library itself spawns no background
   goroutines; every blocked `Publish`/`Next` unblocks immediately. The
@@ -397,7 +400,9 @@ everywhere, not the same one twice.
   collector replicas beyond that count sit idle (`mq.AssignPartitions`
   gives them nothing); too small a buffer and a brief collector hiccup
   stalls every streamer sharing that partition.
-- **Availability.** The broker is intentionally a single replica (an
+- **Availability** (the default single-node install; for leader/standby
+  HA of the broker and the api see "Production deployment" below and
+  [docs/PRODUCTION.md](docs/PRODUCTION.md)). The broker is a single replica (an
   at-least-once in-memory queue needs one place that owns "what hasn't
   been acked yet") and the API gateway's store is intentionally a single
   in-memory instance (there's no shared backend for multiple API replicas
@@ -419,7 +424,19 @@ everywhere, not the same one twice.
 
 ### Known limitations (explicitly out of scope for this exercise)
 
-- `cmd/api` itself is still not horizontally scaled (`api.replicaCount`
+> Several items below were closed by the production pass and are
+> available opt-in (see "Production deployment" and
+> [docs/PRODUCTION.md](docs/PRODUCTION.md)):
+> - api HA (a StatefulSet with synchronous replication);
+> - broker HA (leader/standby via a Lease);
+> - consumer groups instead of static partition assignment;
+> - redelivery of a crashed consumer's batch;
+> - internal mTLS, including an authenticated ingest endpoint.
+>
+> The original text is kept where it still describes the *default*
+> single-node install.
+
+- In the default install, `cmd/api` is not horizontally scaled (`api.replicaCount`
   stays at 1) - durability across a *restart* is now solved by
   `--wal-path`/`store.PersistentStore` (see "Collector & Store" above),
   but that's a single append-only file with no concurrent-writer
@@ -455,10 +472,11 @@ everywhere, not the same one twice.
   there's no reliable "no default StorageClass" signal available then
   that wouldn't also misfire during every offline render) - documented
   instead.
-- The broker is a single point of failure/single replica by design (an
-  at-least-once, in-memory queue needs one place that owns "what hasn't
-  been acked yet"); partition assignment is static (set by replica count),
-  not rebalanced live the way a real consumer-group protocol would.
+- In the default install, the broker is a single replica (a single point
+  of failure), and partition assignment is static (set by replica count).
+  `broker.ha.enabled` adds a synchronously replicated standby, and
+  `collector.mode: group` gives broker-managed partition leases with live
+  rebalancing.
 - Collector→API ingestion is at-least-once, not exactly-once: a collector
   that times out waiting for an ingest ack but whose write actually landed
   will retry. `MemoryStore.Put` now dedupes retries that are identical in
@@ -485,17 +503,19 @@ everywhere, not the same one twice.
   this can spin, and it resolves itself the moment the API comes back,
   but it would still be worth a capped backoff if this were hardened
   further.
-- The broker has no in-flight (visibility-timeout) tracking: a message
-  counts as delivered when fetched, and is redelivered only if
-  explicitly Nacked. Graceful shutdown is covered (collectors finish and
-  ack their in-flight batch; the broker drains its buffers), but a
-  collector that *crashes* mid-batch loses that batch
-  (`TestCrashedConsumerBatchIsNotRedelivered` pins this). A collector that
-  merely *loses its broker connection* mid-batch retries the store write
-  itself, and counts any batch it still can't place as `lost` in its logs.
-  docs/DESIGN_ANALYSIS.md section 2 has the full failure-mode table, and
-  section 7 sketches the lease/visibility-timeout design that would close
-  the crash case. It becomes more important with dynamic consumer groups.
+- ~~A collector that crashed mid-batch lost that batch.~~ Fixed: the
+  broker now tracks in-flight messages and redelivers them after the
+  visibility timeout, or immediately when a consumer-group member's lease
+  expires (`TestCrashedConsumerBatchIsRedelivered`,
+  `TestExpiredMemberIsReassignedAndItsBatchRedelivered`). A collector
+  that loses its broker connection mid-batch still retries the store
+  write itself. docs/DESIGN_ANALYSIS.md section 2 has the full
+  failure-mode table.
+- HA replication is synchronous only to *in-sync* standbys: a standby
+  that stops pulling for 5 s is dropped from the sync set, so that a dead
+  standby can't stall ingest. A leader failure inside that window can
+  lose the writes accepted during it. This is alerted on, and
+  docs/PRODUCTION.md "Limits of the HA design" covers it.
 - WAL replay tolerates corruption: torn, garbage or over-long lines are
   skipped, counted and logged rather than failing startup. Skipped lines
   are, by definition, entries that can't be recovered.
@@ -570,8 +590,9 @@ of a code change:
   ingress-nginx, say) or a service mesh sidecar in front of the plain-HTTP
   `ClusterIP` Service already here, which is what a real cluster would
   put in front of any internal HTTP service, not just this one.
-- **HPA: deliberately not added, because it doesn't fit this
-  architecture.** A `HorizontalPodAutoscaler` scales the `replicas` field
+- **HPA: deliberately not added *for static shards*, because it doesn't
+  fit them** (since then, `collector.mode: group` makes collectors one
+  scalable Deployment, with an optional HPA or KEDA ScaledObject). A `HorizontalPodAutoscaler` scales the `replicas` field
   of *one* Deployment/StatefulSet; `cmd/streamer`/`cmd/collector` are N
   independent single-replica Deployments (one per shard, with
   `--shard-index` baked in at template time - see "Trade-offs" above), so
@@ -662,12 +683,11 @@ be a public one (GitHub Container Registry, Docker Hub) or a private one
 
 ```sh
 make docker-build
-docker tag gpu-telemetry-streamer:latest  <registry>/<path>/gpu-telemetry-streamer:latest
-docker tag gpu-telemetry-collector:latest <registry>/<path>/gpu-telemetry-collector:latest
-docker tag gpu-telemetry-api:latest       <registry>/<path>/gpu-telemetry-api:latest
-docker push <registry>/<path>/gpu-telemetry-streamer:latest
-docker push <registry>/<path>/gpu-telemetry-collector:latest
-docker push <registry>/<path>/gpu-telemetry-api:latest
+V=$(cat VERSION)   # the tag the chart deploys by default (its appVersion)
+for c in streamer collector api; do
+  docker tag  gpu-telemetry-$c:$V <registry>/<path>/gpu-telemetry-$c:$V
+  docker push <registry>/<path>/gpu-telemetry-$c:$V
+done
 
 helm install gpu-telemetry deployments/helm/gpu-telemetry \
   --set global.imageRegistry=<registry>/<path>
@@ -678,10 +698,10 @@ component's image reference (`templates/_helpers.tpl`'s
 `gpu-telemetry.image`), so this is the one value to set rather than
 overriding `streamer.image.repository`/`collector.image.repository`/
 `api.image.repository` separately. If your registry needs
-authentication to pull from, add an `imagePullSecrets` entry to each
-Deployment template (not included here, since it needs a real
-credential this repo has no way to supply) referencing a
-`kubectl create secret docker-registry` Secret.
+authentication, create a pull secret (`kubectl create secret
+docker-registry regcred ...`) and pass `--set
+global.imagePullSecrets[0].name=regcred`; every pod template references
+it.
 
 ## Repository layout
 
@@ -715,7 +735,8 @@ make test             # go test -race -cover ./... + a total coverage line
 make bench            # per-layer micro-benchmarks (see docs/DESIGN_ANALYSIS.md)
 make loadtest         # end-to-end load test; e.g. make loadtest LOADGEN_ARGS="--bytes=2GB"
 make openapi          # (re)generate api/swagger.json and api/swagger.yaml via swag
-make docker-build      # build the three container images
+make docker-build      # build the three container images (tagged VERSION and latest)
+make helm-check       # helm lint + 514 chart option combinations (needs a cluster for the schema check)
 ```
 
 `make test` runs every package's unit tests with the race detector (181
@@ -759,6 +780,37 @@ actually verified instead.
 `make openapi` installs `swag` (pinned version) into `$GOPATH/bin` on
 first use - no manual tool installation step is required.
 
+## Production deployment
+
+The steps below install the simple single-node demo. For a real cluster,
+use the production overlay:
+
+```sh
+helm install gpu-telemetry deployments/helm/gpu-telemetry \
+  -f deployments/helm/gpu-telemetry/values-production.yaml \
+  --set tls.certManager.issuerRef.name=<your-cluster-issuer>
+```
+
+It enables:
+- broker leader/standby HA;
+- a 3-replica api with synchronous replication;
+- collectors in a consumer group with an HPA;
+- internal mTLS via cert-manager;
+- NetworkPolicies and Prometheus alert rules;
+- streamers scraping NVIDIA dcgm-exporter on every GPU node.
+
+[docs/PRODUCTION.md](docs/PRODUCTION.md) covers prerequisites, failover
+behaviour and its limits, scaling, metrics, upgrades, backup and a runbook.
+
+Every push runs CI (`.github/workflows/ci.yml`):
+- unit tests on Go 1.23;
+- `make helm-check` (19 must-fail validations and 514 option combinations
+  validated against a real API server);
+- end-to-end tests on a 3-node kind cluster with Calico
+  (`scripts/e2e-k8s.sh`): the README install; the production overlay
+  with leader kills, a collector crash, NetworkPolicy and mTLS checks, and
+  a no-data-loss check; and a 10-minute soak with repeated failovers.
+
 ## Installation workflow (Kubernetes / Helm)
 
 Assumes a cluster already exists and `kubectl`/`helm` point at it (e.g.
@@ -769,8 +821,9 @@ Assumes a cluster already exists and `kubectl`/`helm` point at it (e.g.
 # no registry needed. For a remote cluster instead, see "Architecture &
 # design considerations" > "Pushing images to a registry / Artifactory".
 eval $(minikube docker-env) && make docker-build
-# kind instead: make docker-build && kind load docker-image \
-#   gpu-telemetry-streamer:latest gpu-telemetry-collector:latest gpu-telemetry-api:latest
+# kind instead (the chart deploys the VERSION tag, 1.0.0, by default):
+#   make docker-build && kind load docker-image \
+#   gpu-telemetry-streamer:1.0.0 gpu-telemetry-collector:1.0.0 gpu-telemetry-api:1.0.0
 
 helm install gpu-telemetry deployments/helm/gpu-telemetry \
   --set streamer.replicaCount=3 \

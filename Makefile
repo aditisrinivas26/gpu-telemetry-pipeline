@@ -60,10 +60,11 @@ $(SWAG):
 ## docker-build: build streamer/collector/api container images, tagged
 ## $(IMAGE_TAG) (default: the VERSION file, which is also the chart's
 ## appVersion and so the tag it deploys by default) and latest.
+DOCKER_BUILD_FLAGS ?=
 docker-build:
-	docker build --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.streamer  -t $(IMAGE_REPO)-streamer:$(IMAGE_TAG)  -t $(IMAGE_REPO)-streamer:latest  .
-	docker build --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.collector -t $(IMAGE_REPO)-collector:$(IMAGE_TAG) -t $(IMAGE_REPO)-collector:latest .
-	docker build --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.api       -t $(IMAGE_REPO)-api:$(IMAGE_TAG)       -t $(IMAGE_REPO)-api:latest       .
+	docker build $(DOCKER_BUILD_FLAGS) --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.streamer  -t $(IMAGE_REPO)-streamer:$(IMAGE_TAG)  -t $(IMAGE_REPO)-streamer:latest  .
+	docker build $(DOCKER_BUILD_FLAGS) --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.collector -t $(IMAGE_REPO)-collector:$(IMAGE_TAG) -t $(IMAGE_REPO)-collector:latest .
+	docker build $(DOCKER_BUILD_FLAGS) --build-arg VERSION=$(VERSION) -f deployments/docker/Dockerfile.api       -t $(IMAGE_REPO)-api:$(IMAGE_TAG)       -t $(IMAGE_REPO)-api:latest       .
 
 ## helm-check: lint the chart and validate 500+ option combinations (needs
 ## kubectl pointed at a cluster for the server-side schema check; pass

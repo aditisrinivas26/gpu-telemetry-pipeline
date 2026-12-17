@@ -125,8 +125,8 @@ Contents:
 | Collector gets SIGTERM mid-batch | Finishes the write, then Acks the batch (or Nacks it so the broker redelivers). Nothing is lost. | `TestPartitionConsumerFinishesInFlightBatchOnShutdown` |
 | Broker connection dies mid-batch; store write succeeds | Entries are stored. The Ack is lost too, so the broker's `acked` counter undercounts, but nothing is lost or duplicated. | (stats only) |
 | Broker connection dies mid-batch; store write fails | The Nack can't reach the broker, and the collector holds the only copy. It retries the write locally (`LocalWriteRetries` = 3, with backoff). If every retry fails, the entries are counted in `Lost` (progress and shutdown logs) and an ERROR is logged. Before this audit they were dropped silently. | `TestBatchSurvivesConnectionLossWhenStoreRecovers`, `TestBatchLossIsCountedWhenEverythingFails` |
-| Collector **crashes** (SIGKILL, OOM) mid-batch | **The batch is lost.** The broker has no in-flight or visibility-timeout tracking, so fetched-but-unacked messages are never redelivered. | `TestCrashedConsumerBatchIsNotRedelivered` (pins the limitation) |
-| Broker crashes | Everything buffered is lost (single in-memory broker). | documented SPOF |
+| Collector **crashes** (SIGKILL, OOM) mid-batch | **Redelivered** (implemented in the production pass). The broker tracks delivered-but-unacked messages and redelivers them after `--visibility-timeout` (30 s), or immediately when a consumer-group member's lease expires. Before this, the batch was lost. | `TestCrashedConsumerBatchIsRedelivered`, `TestExpiredMemberIsReassignedAndItsBatchRedelivered`; live `kill -9` of a collector (2 messages redelivered, published = acked = stored) |
+| Broker crashes | Default install: everything buffered is lost (single in-memory broker). With `broker.ha.enabled`, the standby, which received every publish before it was acknowledged, takes over with every unacknowledged message. | `TestFailoverKeepsEveryUnackedMessage`; CI e2e (leader kill under load, no-loss check) |
 | api crashes mid-append | A torn final WAL line is skipped on replay, and the post-replay compaction removes it before any new append. | `TestTornTailIsCompactedAwayBeforeNewAppends` |
 | WAL write fails part-way (e.g. a full PVC) | The file is truncated back to its pre-write size, so no torn record is left for the next append to be glued onto. The write error is returned; the collector Nacks and retries. | code path only; a partial write isn't reproducible in a unit test |
 | Corrupt or over-long WAL lines | Skipped, counted and logged at WARN; every valid line around them still replays. Before this audit, a line over 1 MiB made replay fail, so the api could never start again. | `TestReplaySkipsCorruptionWithoutFailingStartup` |
@@ -134,10 +134,17 @@ Contents:
 | api restarts with a large WAL | A `startupProbe` (10 min budget) holds off liveness until replay finishes. Before this, the liveness probe killed the pod mid-replay (nothing listens until replay is done), so it could never start again. | live minikube run (reproduced on the old chart; fixed chart replayed 740k entries and became ready) |
 | api memory as retention fills | Memory limit 1536 Mi (was 512 Mi), with `GOMEMLIMIT` set from it. Under the old chart the pod was `OOMKilled` inside its own cgroup at ~522 MB RSS and crash-looped on every replay. | live minikube run; kernel log |
 
-**Only recommended (not implemented):**
-- Broker-side in-flight tracking, i.e. leases with a visibility timeout, which is what would make a consumer *crash* lossless (section 7).
-- A replicated broker or an external log, for broker crashes.
+**Implemented since this analysis was first written:**
+- Broker in-flight tracking (visibility timeout).
+- Consumer groups.
+- Broker leader/standby replication.
+- api leader/standby replication.
+
+docs/PRODUCTION.md lists their limits: synchronous only to *in-sync* standbys, and a Lease rather than a quorum.
+
+**Still only recommended:**
 - `ReadWriteOncePod` on CSI storage.
+- A replicated log with a quorum (Kafka/Raft-class) instead of leader/standby, if losing the writes of a lagging-standby window is unacceptable.
 
 **Recommended on a CSI storage class:** also set the PVC's access mode to `ReadWriteOncePod` (GA in Kubernetes 1.29). The scheduler then refuses to start the second pod at all, which is defence in depth on top of the flock. minikube's hostpath provisioner isn't CSI, so the chart keeps `ReadWriteOnce` by default.
 
@@ -413,9 +420,10 @@ The parts of this repo that survive at 10M/s:
 - graceful drain.
 
 The parts that don't:
-- the single in-process broker;
-- static partition assignment;
-- the single-process in-memory store.
+- a leader/standby broker, now implemented, whose throughput is still one process's;
+- the single-process in-memory store per api replica.
+
+Static partition assignment *does* survive now, as opt-in consumer groups.
 
 ### Other scale notes
 
@@ -435,7 +443,14 @@ Each streamer and collector shard is its own single-replica Deployment, with `--
 - **Scaling changes `N`, and changing `N` reshuffles everything.** Every surviving shard's assignment changes, so all of them must restart with the new `--shard-count`. `helm upgrade` does exactly that, through a changed args hash; a live rebalance isn't possible.
 - **An HPA can't drive it.** An HPA resizes `replicas` of *one* Deployment, but here there are N Deployments of 1 replica each, and the index is baked into each one. A StatefulSet with ordinal-derived indices would still need `N` in every pod, so scaling would still restart every pod.
 
-### What dynamic scaling needs (design; partly enabled here)
+### Dynamic scaling (now implemented: `collector.mode: group`)
+
+What follows was the design. Items 1–4 are now built:
+- **Consumer groups:** `internal/mq/groups.go` and `internal/collector/group.go`.
+- **Visibility timeout:** `internal/mq/partition.go`.
+- **Autoscaling hooks:** the HPA and KEDA `ScaledObject` templates in `templates/collector-group.yaml`.
+
+Assignment is round-robin over sorted member IDs, not sticky: a rebalance can move more partitions than strictly necessary. Each collector finishes and acks its in-flight batch before switching, so this costs only a brief pause, not correctness.
 
 **Collectors on queue depth.**
 

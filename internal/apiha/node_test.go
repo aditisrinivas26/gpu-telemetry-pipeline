@@ -2,6 +2,7 @@ package apiha
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log/slog"
 	"net"
@@ -65,7 +66,14 @@ func startReplicas(t *testing.T, ids []string, files tlsutil.Files) (*ha.ManualL
 		mu.Lock()
 		httpFor[node.ReplicationAddr()] = ln.Addr().String()
 		mu.Unlock()
-		hs := &http.Server{Handler: h, TLSConfig: srvTLS}
+		// Each server gets its own config: http2 setup mutates
+		// Server.TLSConfig in place (a data race the CI race detector
+		// caught when servers shared one).
+		var hsTLS *tls.Config
+		if srvTLS != nil {
+			hsTLS = srvTLS.Clone()
+		}
+		hs := &http.Server{Handler: h, TLSConfig: hsTLS}
 		if srvTLS != nil {
 			go func() { _ = hs.ServeTLS(ln, "", "") }()
 		} else {

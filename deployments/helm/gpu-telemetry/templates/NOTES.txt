@@ -15,10 +15,18 @@ active slot release also has api.envoy.enabled=true.{{ end }}
 Elastic GPU Telemetry Pipeline deployed as release "{{ .Release.Name }}".
 
 Components:
-  - {{ include "gpu-telemetry.fullname" . }}-broker            (custom MQ, 1 replica)
-  - {{ include "gpu-telemetry.fullname" . }}-streamer-0..{{ sub .Values.streamer.replicaCount 1 }}   ({{ .Values.streamer.replicaCount }} shard(s), one Deployment each)
-  - {{ include "gpu-telemetry.fullname" . }}-collector-0..{{ sub .Values.collector.replicaCount 1 }}  ({{ .Values.collector.replicaCount }} shard(s), one Deployment each)
-  - {{ include "gpu-telemetry.fullname" . }}-api                ({{ .Values.api.replicaCount }} replica(s))
+  - {{ include "gpu-telemetry.fullname" . }}-broker      ({{ if .Values.broker.ha.enabled }}leader/standby, {{ .Values.broker.ha.replicas }} pods{{ else }}custom MQ, 1 replica{{ end }})
+  {{- if eq .Values.streamer.source "dcgm" }}
+  - {{ include "gpu-telemetry.fullname" . }}-streamer    (DaemonSet scraping dcgm-exporter on :{{ .Values.streamer.dcgm.port }} of each node)
+  {{- else }}
+  - {{ include "gpu-telemetry.fullname" . }}-streamer-0..{{ sub .Values.streamer.replicaCount 1 }}  ({{ .Values.streamer.replicaCount }} CSV shard(s), one Deployment each)
+  {{- end }}
+  {{- if eq .Values.collector.mode "group" }}
+  - {{ include "gpu-telemetry.fullname" . }}-collector   (consumer group, {{ if .Values.collector.autoscaling.enabled }}autoscaled {{ .Values.collector.autoscaling.minReplicas }}-{{ .Values.collector.autoscaling.maxReplicas }}{{ else }}{{ .Values.collector.replicaCount }} replica(s){{ end }})
+  {{- else }}
+  - {{ include "gpu-telemetry.fullname" . }}-collector-0..{{ sub .Values.collector.replicaCount 1 }} ({{ .Values.collector.replicaCount }} static shard(s), one Deployment each)
+  {{- end }}
+  - {{ include "gpu-telemetry.fullname" . }}-api         ({{ if .Values.api.ha.enabled }}StatefulSet, {{ .Values.api.replicaCount }} replicas, one write leader{{ else }}1 replica{{ end }})
 
 To reach the API from your machine:
 
@@ -26,9 +34,9 @@ To reach the API from your machine:
 
 Then, in another terminal:
 
-  curl http://localhost:{{ .Values.api.port }}/api/v1/gpus
+  curl {{ if .Values.tls.enabled }}-k https{{ else }}http{{ end }}://localhost:{{ .Values.api.port }}/api/v1/gpus{{ if .Values.api.auth.enabled }} -H "X-API-Key: $(kubectl get secret {{ include "gpu-telemetry.fullname" . }}-api-auth -o jsonpath={.data.api-key} | base64 -d)"{{ end }}
   # rows are stamped with the current time, so query a window around now:
-  curl "http://localhost:{{ .Values.api.port }}/api/v1/gpus/<uuid>/telemetry?start_time=$(date -u +%Y-%m-%d)T00:00:00Z&end_time=$(date -u +%Y-%m-%d)T23:59:59Z"
+  curl {{ if .Values.tls.enabled }}-k {{ end }}"{{ if .Values.tls.enabled }}https{{ else }}http{{ end }}://localhost:{{ .Values.api.port }}/api/v1/gpus/<uuid>/telemetry?start_time=$(date -u +%Y-%m-%d)T00:00:00Z&end_time=$(date -u +%Y-%m-%d)T23:59:59Z"
 
 {{- if .Values.api.envoy.enabled }}
 
@@ -45,16 +53,22 @@ release's Service ({{ .Values.blueGreen.router.name }}); switch slots with:
   helm upgrade <router-release> <chart> --reset-then-reuse-values --set blueGreen.router.activeSlot=<blue|green>
 {{- end }}
 
+{{- if or .Values.broker.ha.enabled .Values.api.ha.enabled }}
+
+High availability: {{ if .Values.broker.ha.enabled }}broker leader/standby (Lease {{ include "gpu-telemetry.fullname" . }}-broker){{ end }}{{ if and .Values.broker.ha.enabled .Values.api.ha.enabled }}, {{ end }}{{ if .Values.api.ha.enabled }}api x{{ .Values.api.replicaCount }} (Lease {{ include "gpu-telemetry.fullname" . }}-api){{ end }}.
+Current leaders: kubectl get lease -n {{ .Release.Namespace }} -o custom-columns=NAME:.metadata.name,HOLDER:.spec.holderIdentity
+{{ end }}
 Logs are JSON at level "{{ .Values.pipeline.logLevel }}" (pipeline.logLevel); the broker exposes
 Prometheus metrics (queue depth per partition) on :{{ .Values.broker.healthPort }}/metrics.
 
-To scale streamers/collectors (up to 10 each):
+To scale streamers/collectors{{ if eq .Values.collector.mode "group" }} (collectors in group mode: up to pipeline.partitions){{ else }} (up to 10 each){{ end }}:
 
   helm upgrade {{ .Release.Name }} <chart> --reset-then-reuse-values --set streamer.replicaCount=5 --set collector.replicaCount=5
 {{- if .Values.api.persistence.enabled }}
 
-The api gateway persists telemetry to a PersistentVolumeClaim
-({{ include "gpu-telemetry.fullname" . }}-api-data) so it survives a
+The api gateway persists telemetry to {{ if .Values.api.ha.enabled }}one PersistentVolumeClaim per replica
+(data-{{ include "gpu-telemetry.fullname" . }}-api-N){{ else }}a PersistentVolumeClaim
+({{ include "gpu-telemetry.fullname" . }}-api-data){{ end }} so it survives a
 restart. This install only *creates* that PVC - it does not wait for it
 to actually bind. If your cluster has no default StorageClass (and
 api.persistence.storageClassName wasn't set to one that exists), the PVC

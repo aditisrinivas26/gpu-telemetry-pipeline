@@ -21,6 +21,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod   # the module's minimum Go version (1.23)
+          cache: false              # stdlib only: there is no go.sum to key a cache on
       - name: go mod tidy is a no-op (stdlib only)
         run: go mod tidy && git diff --exit-code go.mod
       - name: gofmt
@@ -92,7 +93,9 @@ jobs:
           kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout=300s
       - name: build images and load them into kind
         run: |
-          make docker-build
+          # No provenance attestations: kind can't import the extra manifests
+          # Docker's containerd image store adds ("content digest not found").
+          make docker-build DOCKER_BUILD_FLAGS=--provenance=false
           v=$(cat VERSION)
           kind load docker-image --name e2e gpu-telemetry-streamer:$v gpu-telemetry-collector:$v gpu-telemetry-api:$v
           docker pull curlimages/curl:8.11.1 && kind load docker-image --name e2e curlimages/curl:8.11.1
